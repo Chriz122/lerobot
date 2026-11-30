@@ -240,13 +240,32 @@ def test_waits_for_arm_to_reach_before_closing(setup):
             q = q + 0.05 * (q_cmd - q)                 # 很慢才追上
             if np.max(np.abs(np.degrees(q_cmd - q))) < 0.5:
                 lagging = False
-            assert cmd["left_gripper.pos"] < -50.0, "手臂還沒到位就開始閉合"
+            assert cmd["left_gripper.pos"] == pytest.approx(grip), "手臂還沒到位就開始閉合"
         else:
             q = q_cmd
         grip = cmd["left_gripper.pos"]
         if servo.phase == Phase.LIFT:
             break
     assert servo.phase == Phase.LIFT and not lagging
+
+
+def test_gripper_opening_uses_depth_scaled_bottle_width(setup):
+    model, _, _, _, target = setup
+    servo = ArmGraspServo("left", model, target, INTR, WH, ServoConfig())
+    servo._track_box(1, Box(20, 20, 60, 90, 0.9), INTR.fx / 1000)
+    assert not servo._open_gripper(0.1)
+    assert servo._grip_cmd == pytest.approx(-6.0)
+    assert servo._open_gripper(1.0)
+    assert servo._grip_cmd == pytest.approx(-32.0)
+    servo._track_box(2, Box(20, 20, 100, 90, 0.9), INTR.fx / 2000)
+    assert servo._open_gripper(1.0)
+    assert servo._grip_cmd == pytest.approx(-32.0)
+    servo._track_box(3, Box(0, 20, 25, 90, 0.9), INTR.fx / 1000)
+    assert servo._open_gripper(1.0)
+    assert servo._grip_cmd == pytest.approx(-32.0)
+    servo._track_box(4, Box(20, 20, 120, 90, 0.9), INTR.fx / 1000)
+    assert servo._open_gripper(1.0)
+    assert servo._grip_cmd == pytest.approx(-55.0)
 
 
 @pytest.mark.parametrize("back", [0.0, 0.01, 0.03])

@@ -80,6 +80,7 @@ class ServoConfig:
     reach_timeout_s: float = 2.0
     gripper_open_deg: float = -55.0
     gripper_closed_deg: float = 0.0
+    gripper_open_deg_per_mm: float = 0.8
     gripper_speed_deg_s: float = 60.0
     close_hold_s: float = 1.0
     center_u: bool = True                      # 水平目標用畫面中心（相機在兩指中間上方）；False = 用示教時的 u
@@ -296,6 +297,7 @@ class ArmGraspServo:
         self._last_det_id = -1
         self._lock_w: np.ndarray | None = None       # 鎖定的瓶子點（基座座標，m）
         self.tracked: tuple[int, Box] | None = None  # (frame_id, 框)：目前追蹤的那一個框（存圖用）
+        self._bottle_width_mm: float | None = None
         self._last_good_t = 0.0
         self._v_tcp = np.zeros(3)
         self._w_tcp = np.zeros(3)
@@ -381,10 +383,10 @@ class ArmGraspServo:
         elif self.phase == Phase.SERVO:
             self._servo_step(det if new_det else None, now, dt)
         elif self.phase == Phase.DESCEND:
-            self._open_gripper(dt)
-            vec = self.target.descent_vector          # 照示教時的實際路徑走回夾取位姿，再多深入 extra_depth_m
-            dist = float(np.linalg.norm(vec)) + self.cfg.extra_depth_m
-            self._move_tcp(vec, self.cfg.descend_speed_m_s, dist, dt, Phase.CLOSE, now)
+            if self._open_gripper(dt):
+                vec = self.target.descent_vector      # 照示教路徑走回夾取位姿，再多深入 extra_depth_m
+                dist = float(np.linalg.norm(vec)) + self.cfg.extra_depth_m
+                self._move_tcp(vec, self.cfg.descend_speed_m_s, dist, dt, Phase.CLOSE, now)
         elif self.phase == Phase.CLOSE:
             # 先等手臂真的走到底（有重力時實際位置會落後命令），再閉合夾爪
             if not self._reached:
@@ -476,6 +478,15 @@ class ArmGraspServo:
         r_t, p_t = self.model.fk(q)
         return p_t + r_t @ bottle_in_tcp(self.intr, self.target.r_tcp_cam, self.target.cam_p_tcp, c[0], c[1], z)
 
+    def _track_box(self, frame_id: int, box: Box, depth_m: float) -> None:
+        self.tracked = (frame_id, box)
+        # 框碰到左右邊界時，量到的只是可見部分，沿用最後一次完整寬度。
+        if box.x0 <= EDGE_PX or box.x1 >= self.image_w - 1 - EDGE_PX:
+            return
+        width_mm = (box.x1 - box.x0) * depth_m * 1000.0 / self.intr.fx
+        if np.isfinite(width_mm) and width_mm > 0:
+            self._bottle_width_mm = float(width_mm)
+
     def _pick_locked(self, det: Detection, cands: list[tuple[Box, float]], q: np.ndarray,
                      gate_m: float) -> tuple[tuple[Box, float, np.ndarray] | None, float | None]:
         """從候選框裡只挑「鎖定的那支瓶子」：瓶子點離鎖定位置（水平）最近，且在 gate_m 以內。
@@ -493,7 +504,7 @@ class ArmGraspServo:
         if best is None or best_d > gate_m:
             return None, best_d
         self._lock_w = self._lock_w + self.cfg.lock_filter * (best_p - self._lock_w)
-        self.tracked = (det.frame_id, best[0])
+        self._track_box(det.frame_id, best[0], best[1])
         return best, best_d
 
     def position_error(self, c: np.ndarray, z: float, q: np.ndarray) -> np.ndarray:
@@ -602,8 +613,10 @@ class ArmGraspServo:
         if self._streak and self._lock_w is not None and \
                 np.linalg.norm((p_w - self._lock_w)[:2]) > cfg.track_gate_m:
             self._streak = 0                  # 連續幾次看到的不是同一支瓶子：重新計數
+        if not self._streak:
+            self._bottle_width_mm = None
         self._lock_w = p_w
-        self.tracked = (det.frame_id, best[0])
+        self._track_box(det.frame_id, best[0], best[1])
         self._streak += 1
         if self._streak < cfg.trigger_frames:
             return None
@@ -692,6 +705,7 @@ class ArmGraspServo:
                 err = self.position_error(c, z, q_img)
                 self._last_err = float(np.linalg.norm(err))
                 rec.update(u=round(float(c[0]), 1), v=round(float(c[1]), 1), z=round(z, 4),
+                           bottle_width_mm=None if self._bottle_width_mm is None else round(self._bottle_width_mm, 1),
                            ex=round(float(err[0]), 4), ey=round(float(err[1]), 4), ez=round(float(err[2]), 4))
                 w_tcp, bottle_w, oerr = np.zeros(3), None, {}
                 if self._orient_axes:
@@ -762,10 +776,15 @@ class ArmGraspServo:
         deg = self.model.q_to_deg(self._q_cmd + dq)
         self._q_cmd = self.model.deg_to_q(self.model.clip_deg(deg))
 
-    def _open_gripper(self, dt: float) -> None:
-        target = self.cfg.gripper_open_deg
-        step = self.cfg.gripper_speed_deg_s * dt
+    def _open_gripper(self, dt: float) -> bool:
+        cfg = self.cfg
+        target = cfg.gripper_open_deg
+        if self._bottle_width_mm is not None:
+            target = float(np.clip(cfg.gripper_closed_deg - self._bottle_width_mm * cfg.gripper_open_deg_per_mm,
+                                   cfg.gripper_open_deg, cfg.gripper_closed_deg))
+        step = cfg.gripper_speed_deg_s * dt
         self._grip_cmd += float(np.clip(target - self._grip_cmd, -step, step))
+        return abs(self._grip_cmd - target) <= 1e-6
 
     def _command(self) -> dict:
         deg = self.model.clip_deg(self.model.q_to_deg(self._q_cmd))
