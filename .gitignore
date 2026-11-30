@@ -81,6 +81,7 @@ coverage.xml
 ### Logs & Temporary Files ###
 logs/
 tmp/
+openarm_src/grasp/runs/*/summary.txt
 *.log
 *.csv
 *.png
