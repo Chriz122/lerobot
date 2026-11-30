@@ -275,9 +275,9 @@ def main() -> None:
     ap.add_argument("--serial", default=None, help="腕部 D405 序號（預設依 --side）")
     ap.add_argument("--width", type=int, default=424)
     ap.add_argument("--height", type=int, default=240)
-    ap.add_argument("--query", default="bottle", help="OWLv2 查詢文字，例如 'blue bottle'、'cola bottle'")
+    ap.add_argument("--query", default="bottle", help="偵測器查詢文字，例如 'blue bottle'、'cola bottle'")
     ap.add_argument("--detector", choices=BACKENDS, default="owlv2",
-                    help="偵測器：owlv2 或 yoloe（YOLOE-26-seg）；要與 rollout 的 --strategy.detector 相同")
+                    help="使用與 rollout 的 --strategy.detector 相同的偵測器")
     ap.add_argument("--detector-model", default=None, help="偵測器權重（空白 = 預設）")
     ap.add_argument("--retreat", type=float, default=0.10, help="示教位置沿接近軸後退多少 (m)，之後下降實際後退的距離")
     ap.add_argument("--handeye-rpy", type=float, nargs=3, default=list(NOMINAL_HANDEYE_RPY),

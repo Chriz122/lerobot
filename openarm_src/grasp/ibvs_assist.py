@@ -26,6 +26,8 @@ from lerobot.rollout.strategies.base import BaseStrategy
 from lerobot.rollout.strategies.core import send_next_action
 from lerobot.utils.cycle_timer import CycleTimer
 
+from .detector import DEFAULT_MODEL, DEFAULT_SAM31_MODEL, DEFAULT_YOLOE_MODEL
+
 logger = logging.getLogger(__name__)
 
 GRASP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -39,9 +41,10 @@ class IbvsAssistStrategyConfig(RolloutStrategyConfig):
     arms: str = "left,right"
     teach_dir: str = GRASP_DIR
     observe_only: bool = False          # 只偵測、印出何時會接手，不覆寫任何命令（第一次上機先用這個）
-    detector: str = "owlv2"             # 偵測器：owlv2（預設）或 yoloe（YOLOE-26-seg，偵測 + 分割，深度只取瓶子像素）
-    detector_model: str = "google/owlv2-base-patch16-ensemble"
-    yoloe_model: str = "~/models/yoloe/yoloe-26s-seg.pt"   # detector=yoloe 時的權重（n / s / m / l 可換）
+    detector: str = "owlv2"             # OWLv2、YOLOE-26-seg 或 SAM 3.1
+    detector_model: str = DEFAULT_MODEL
+    yoloe_model: str = DEFAULT_YOLOE_MODEL
+    sam31_model: str = DEFAULT_SAM31_MODEL
     detector_threshold: float = 0.10
     detector_hz: float = 30.0           # 偵測頻率上限；實際受推論時間限制（1 台相機約 28 Hz、2 台約 19 Hz）
     idle_detect_every: int = 3          # 有手臂在接手時，其他閒置手臂的相機每幾拍才送一次偵測（讓接手的手臂偵測更快）
@@ -128,7 +131,11 @@ class IbvsAssistStrategy(BaseStrategy):
             queries[cam_name] = [target.query] if target.query.strip() == "bottle" else [target.query, "bottle"]
             logger.info("[IBVS] %s 手臂啟用：查詢「%s」，s*=(%.0f, %.0f) px、%.1f cm", side, target.query,
                         target.u, target.v, target.depth_m * 100)
-        model_name = cfg.yoloe_model if cfg.detector == "yoloe" else cfg.detector_model
+        model_name = {
+            "owlv2": cfg.detector_model,
+            "yoloe": cfg.yoloe_model,
+            "sam3.1": cfg.sam31_model,
+        }.get(cfg.detector)
         if queries:
             logger.info("[IBVS] 偵測器：%s（%s）", cfg.detector, model_name)
         self._detector = AsyncDetector(queries, cfg.detector_threshold, model_name, cfg.detector_hz,

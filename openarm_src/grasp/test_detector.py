@@ -2,9 +2,69 @@
 
 執行：PYTHONPATH=$HOME/lerobot pytest openarm_src/grasp/test_detector.py
 """
-import numpy as np
+import sys
+from pathlib import Path
+from types import SimpleNamespace
 
-from openarm_src.grasp.detector import Box, Detection, _pack_mask, _unpack_mask, box_depth_m, merge_duplicate_boxes
+import numpy as np
+import pytest
+import torch
+
+from openarm_src.grasp.detector import (
+    Box,
+    Detection,
+    _pack_mask,
+    _unpack_mask,
+    box_depth_m,
+    make_detector,
+    merge_duplicate_boxes,
+)
+
+
+def test_sam31_keeps_camera_queries_and_aligned_masks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    weights = tmp_path / "sam3.1_multiplex.pt"
+    weights.touch()
+    prompts: list[list[str]] = []
+
+    class Boxes:
+        def __init__(self, coordinates: list[list[int]]) -> None:
+            self.xyxy = torch.tensor(coordinates)
+            self.conf = torch.full((len(coordinates),), 0.9)
+            self.cls = torch.arange(len(coordinates))
+
+        def __len__(self) -> int:
+            return len(self.xyxy)
+
+    class Predictor:
+        def __init__(self, overrides: dict) -> None:
+            assert overrides["model"] == str(weights)
+            assert overrides["conf"] == 0.2
+
+        def __call__(self, *, source: np.ndarray, text: list[str]) -> list[SimpleNamespace]:
+            prompts.append(text)
+            assert source[0, 0].tolist() == [30, 20, 10]
+            mask = torch.zeros((len(text), *source.shape[:2]), dtype=torch.bool)
+            mask[0, 1:6, 1:5] = True
+            boxes = [[1, 1, 5, 6]]
+            if len(text) == 2:
+                mask[1, 1:6, 7:11] = True
+                boxes.append([7, 1, 11, 6])
+            return [SimpleNamespace(boxes=Boxes(boxes), masks=SimpleNamespace(data=mask))]
+
+    monkeypatch.setitem(sys.modules, "ultralytics.models.sam", SimpleNamespace(SAM3SemanticPredictor=Predictor))
+    detector = make_detector("sam3.1", {"left": ["blue bottle", "bottle"], "right": "cola bottle"}, 0.2, str(weights))
+    left = np.full((8, 12, 3), [10, 20, 30], dtype=np.uint8)
+    right = np.full((10, 14, 3), [10, 20, 30], dtype=np.uint8)
+    results = detector.detect({"left": left, "right": right})
+
+    assert prompts == [["blue bottle", "bottle"], ["cola bottle"]]
+    assert [box.label for box in results["left"]] == [0, 1]
+    assert [box.label for box in results["right"]] == [0]
+    left_mask = results["left"][1].mask
+    right_mask = results["right"][0].mask
+    assert left_mask is not None and left_mask.shape == (8, 12)
+    assert left_mask[2, 8]
+    assert right_mask is not None and right_mask.shape == (10, 14)
 
 
 def test_overlapping_duplicates_keep_highest_score():
