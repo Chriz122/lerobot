@@ -70,6 +70,9 @@ class IbvsAssistStrategyConfig(RolloutStrategyConfig):
     # 漸增回原本的上限（OPENARM_MAX_STEP_DEG，預設 4°），歷時 handback_ramp_s 秒。0 = 不額外限速
     handback_ramp_s: float = 2.0
     handback_start_step_deg: float = 0.3
+    # 一支手臂 IBVS 夾取時，另一支手臂停住（保持最後一次命令的姿態與夾爪），IBVS 結束後兩支一起交回 ACT。
+    # false = 另一支照常跟 ACT 動
+    freeze_other_arm: bool = False
 
 
 class IbvsAssistStrategy(BaseStrategy):
@@ -131,6 +134,8 @@ class IbvsAssistStrategy(BaseStrategy):
         self._detector = AsyncDetector(queries, cfg.detector_threshold, model_name, cfg.detector_hz,
                                        backend=cfg.detector) if queries else None
         self._overrides: dict[str, float] = {}
+        self._last_sent: dict[str, float] = {}       # 最後一次送出的命令（停住的手臂保持這個姿態）
+        self._frozen: dict[str, dict[str, float]] = {}   # freeze_other_arm：停住的手臂 -> 保持的命令
 
         # 攔截送往機器人的命令：接手中的手臂改用 IBVS 命令
         wrapper = ctx.hardware.robot_wrapper
@@ -139,6 +144,7 @@ class IbvsAssistStrategy(BaseStrategy):
         def send_with_overrides(action):
             if self._overrides:
                 action = {**action, **self._overrides}
+            self._last_sent.update({k: float(v) for k, v in action.items() if k.endswith(".pos")})
             return orig_send(action)
 
         wrapper.send_action = send_with_overrides
@@ -252,11 +258,39 @@ class IbvsAssistStrategy(BaseStrategy):
                 if not (servo.phase.value == "aborted" and side in self._abort_saved):
                     self._save_snapshot(side, rgb, det, servo.phase.value)
                 self._save_trace(side, servo)
+        handback |= self._freeze_others(obs, overrides)
         if handback:
             # 交回 ACT：清掉接手前規劃的動作，讓 ACT 從目前姿態重新推論
             engine.reset()
             interpolator.reset()
         return overrides
+
+    def _freeze_others(self, obs: dict, overrides: dict[str, float]) -> bool:
+        """freeze_other_arm：有手臂在 IBVS 時，其他手臂保持最後一次命令的姿態（含夾爪）。
+        回傳 True = 這一拍解除停住（要清掉 ACT 的動作佇列，從目前姿態重新推論）。"""
+        active = {side for side, s in self._servos.items() if s.active}
+        if self.config.freeze_other_arm and active:
+            for side in ("left", "right"):
+                if side in active:
+                    self._frozen.pop(side, None)       # 停住的手臂自己觸發了 IBVS：改由 IBVS 控制
+                    continue
+                if f"{side}_joint_1.pos" not in obs:
+                    continue
+                if side not in self._frozen:
+                    hold = {k: v for k, v in self._last_sent.items() if k.startswith(f"{side}_")}
+                    if not hold:                       # 還沒送過命令：用目前的實際角度
+                        hold = {k: float(v) for k, v in obs.items() if k.startswith(f"{side}_") and k.endswith(".pos")}
+                    self._frozen[side] = hold
+                    logger.info("[IBVS] %s 停住（%s 正在 IBVS 夾取），保持目前姿態", side, "、".join(sorted(active)))
+                overrides.update(self._frozen[side])
+            return False
+        if not self._frozen:
+            return False
+        for side in list(self._frozen):
+            logger.info("[IBVS] %s 恢復 ACT", side)
+            self._soften_handback(side)               # 停住期間 ACT 想去的姿態可能差很多：同樣漸進限速
+        self._frozen.clear()
+        return True
 
     def _soften_handback(self, side: str) -> None:
         """交回 ACT：這支手臂的 step_guard 暫時更嚴格，避免 ACT 第一拍大跳動。"""
