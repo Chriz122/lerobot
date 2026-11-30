@@ -8,6 +8,7 @@ ACT ──(腕部相機連續 3 次看到瓶子)──> [太近就先後退] ─
 
 - 偵測：OWLv2（`google/owlv2-base-patch16-ensemble`，預設），兩台腕部相機一起推論，RTX 3090 Ti 上約 50 ms。
   - 或 YOLOE-26-seg（`--strategy.detector=yoloe`）：偵測 + 實例分割，兩台約 25 ms。深度只取遮罩裡的瓶子像素，見下方「偵測器：OWLv2 / YOLOE-26-seg」。
+  - 或 SAM 3.1（`--strategy.detector=sam3.1`）：依各腕部相機的文字查詢分割瓶子，並用遮罩篩選深度像素。
 - 特徵：只用瓶子框中心的 **u** 和 D405 框內**深度 Z**。
   - 左右：預設把瓶子水平置中到**畫面中心** cx（相機在兩指正中間上方，`center_u=true`）；`center_u=false` 才用示教時的 u\*。沿相機 x 軸的水平方向移動。
   - 前後：讓深度等於示教的 Z\*，沿夾爪接近方向的水平分量移動。
@@ -44,7 +45,7 @@ ACT ──(腕部相機連續 3 次看到瓶子)──> [太近就先後退] ─
 | `bottle_teach.py` | 每支手臂示教一次：記錄期望特徵，產生 `teach_<side>.json` |
 | `ibvs_assist.py` | lerobot-rollout 策略 `--strategy.type=ibvs_assist`；`rollout_home.py` 會自動註冊 |
 | `servo.py` | 單臂狀態機：等待觸發 → 伺服 → 下降 → 夾取 → 提起 → 交回 |
-| `detector.py` | OWLv2 背景偵測執行緒 |
+| `detector.py` | OWLv2、YOLOE-26-seg、SAM 3.1 的背景偵測行程 |
 | `kinematics.py` | Pinocchio 單臂運動學（`OPENARM_URDF`） |
 | `test_grasp_servo.py` | 離線閉迴路測試：真實 URDF 運動學 + 合成相機 |
 | `test_orientation.py` | 姿態控制的數學測試（瓶軸擬合、對準旋轉），不需 URDF |
@@ -124,6 +125,32 @@ python eval_trials.py \
 - 只傳給 IBVS 回合的參數用 `--ibvs-arg`，例如 `--ibvs-arg=--strategy.arms=left`。
 - 看統計：`python eval_trials.py --summary --log eval_ibvs.csv`。
 
+## SAM 3.1 rollout
+
+在執行 OpenArm rollout 的 Python 環境安裝推論套件，並申請下載 [Meta SAM 3.1 權重](https://huggingface.co/facebook/sam3.1)。將 `sam3.1_multiplex.pt` 存到 `~/models/sam3.1/`。[Ultralytics 安裝與推論說明](https://docs.ultralytics.com/models/sam-3/)
+
+```bash
+uv pip install --upgrade ultralytics 'git+https://github.com/ultralytics/CLIP.git'
+```
+
+沿用既有的 `OPENARM_URDF` 和左右手 `teach_<side>.json`。如果需要用 SAM 3.1 示教，可執行 `python -m openarm_src.grasp.bottle_teach --side left --detector sam3.1 --query "blue bottle"`。
+
+從 repo 根目錄執行。相機序號、CAN 埠及 ACT 路徑沿用上方範例，請依機器配置調整。
+
+```bash
+OPENARM_HOME="$PWD/openarm_src/reset.json" uv run --no-sync python -m openarm_src.rollout_home \
+  --strategy.type=ibvs_assist --strategy.detector=sam3.1 \
+  --strategy.sam31_model="$HOME/models/sam3.1/sam3.1_multiplex.pt" \
+  --policy.path="$HOME/models/act_openarm_200k/400000/pretrained_model" \
+  --duration=45 --fps=30 \
+  --robot.type=bi_openarm_follower --robot.id=bi_follower \
+  --robot.left_arm_config.port=can1 --robot.left_arm_config.side=left \
+  --robot.right_arm_config.port=can0 --robot.right_arm_config.side=right \
+  --robot.cameras='{"ego":{"type":"intelrealsense","serial_number_or_name":"239222300027","width":640,"height":480,"fps":30},"wrist_left":{"type":"intelrealsense","serial_number_or_name":"353322271140","width":424,"height":240,"fps":30},"wrist_right":{"type":"intelrealsense","serial_number_or_name":"353322271542","width":424,"height":240,"fps":30}}'
+```
+
+加 `--strategy.observe_only=true` 可先看是否達到接手條件，由 ACT 控制全程。
+
 ## 偵測器：OWLv2 / YOLOE-26-seg
 
 `--strategy.detector=yoloe` 改用 [YOLOE-26-seg](https://docs.ultralytics.com/models/yoloe)（Ultralytics，開放詞彙偵測 + 實例分割）。
@@ -180,8 +207,9 @@ python -m openarm_src.grasp.compare_detectors \
 |---|---|---|
 | `arms` | `left,right` | 哪些手臂可以接手 |
 | `observe_only` | `false` | 只偵測、不接手 |
-| `detector` | `owlv2` | 偵測器：`owlv2` 或 `yoloe`（YOLOE-26-seg） |
+| `detector` | `owlv2` | 偵測器選項為 `owlv2`、`yoloe` 或 `sam3.1` |
 | `yoloe_model` | `~/models/yoloe/yoloe-26s-seg.pt` | `detector=yoloe` 時的權重 |
+| `sam31_model` | `~/models/sam3.1/sam3.1_multiplex.pt` | `detector=sam3.1` 時的權重 |
 | `detector_threshold` | 0.10 | OWLv2 輸出框的最低分數（追蹤時也用 0.10） |
 | `trigger_score` / `trigger_frames` | 0.25 / 3 | 觸發用的分數門檻與連續次數 |
 | `trigger_max_depth_m` | 0.35 | 瓶子比這個近才接手 |

@@ -1,5 +1,5 @@
 """
-開放詞彙瓶子偵測（腕部相機）：OWLv2（預設）或 YOLOE-26-seg（偵測 + 實例分割，`detector=yoloe`）。
+開放詞彙瓶子偵測（腕部相機）：OWLv2、YOLOE-26-seg 或 SAM 3.1。
 
 AsyncDetector 在「獨立行程」推論：影像前處理與模型 forward 都很吃 Python（GIL），
 放在控制迴圈同一個行程會拖慢 ACT 的 fps。主行程只保留每台相機最新一幀，
@@ -9,19 +9,25 @@ from __future__ import annotations
 
 import logging
 import multiprocessing as mp
+import os
 import threading
 import time
-import os
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from ultralytics.engine.results import Results
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "google/owlv2-base-patch16-ensemble"
 # YOLOE-26-seg：第一次使用時權重（約 30 MB）與文字編碼器 mobileclip2（約 240 MB）會下載到這個資料夾
 DEFAULT_YOLOE_MODEL = "~/models/yoloe/yoloe-26s-seg.pt"
-BACKENDS = ("owlv2", "yoloe")
+DEFAULT_SAM31_MODEL = "~/models/sam3.1/sam3.1_multiplex.pt"
+BACKENDS = ("owlv2", "yoloe", "sam3.1")
 
 
 @dataclass
@@ -32,7 +38,7 @@ class Box:
     y1: float
     score: float
     label: int = 0           # 符合第幾個查詢：0 = 指定的瓶子（例如 coca cola bottle），1 = 一般的 bottle
-    mask: np.ndarray | None = field(default=None, repr=False, compare=False)   # YOLOE-seg：瓶子像素（HxW bool）
+    mask: np.ndarray | None = field(default=None, repr=False, compare=False)   # 瓶子像素（HxW bool）
 
     @property
     def center(self) -> np.ndarray:
@@ -170,6 +176,23 @@ class BottleDetector:
         return boxes
 
 
+def _segmentation_boxes(result: Results, h: int, w: int, label_fn: Callable[[int], int]) -> list[Box]:
+    if result.boxes is None or not len(result.boxes):
+        return []
+    items = []
+    xyxy = result.boxes.xyxy.float().cpu().numpy()
+    conf = result.boxes.conf.float().cpu().numpy()
+    cls = result.boxes.cls.int().cpu().numpy()
+    masks = (result.masks.data > 0.5).cpu().numpy() if result.masks is not None else None
+    for i, ((x0, y0, x1, y1), score, label) in enumerate(zip(xyxy, conf, cls)):
+        x0, x1 = np.clip([x0, x1], 0, w - 1)
+        y0, y1 = np.clip([y0, y1], 0, h - 1)
+        if x1 - x0 > 2 and y1 - y0 > 2:
+            mask = masks[i] if masks is not None and masks[i].shape == (h, w) else None
+            items.append(Box(float(x0), float(y0), float(x1), float(y1), float(score), label_fn(int(label)), mask))
+    return items
+
+
 class YoloeDetector:
     """YOLOE-26-seg（Ultralytics）開放詞彙偵測 + 實例分割。介面同 BottleDetector，Box.mask = 瓶子像素。
 
@@ -216,23 +239,6 @@ class YoloeDetector:
         return model.predict([np.ascontiguousarray(im[..., ::-1]) for im in images], conf=self.threshold,
                              verbose=False, retina_masks=True, device=self.device)
 
-    @staticmethod
-    def _boxes(r, h: int, w: int, label_fn) -> list[Box]:
-        items = []
-        if r.boxes is None or not len(r.boxes):
-            return items
-        xyxy = r.boxes.xyxy.float().cpu().numpy()
-        conf = r.boxes.conf.float().cpu().numpy()
-        cls = r.boxes.cls.int().cpu().numpy()
-        masks = (r.masks.data > 0.5).cpu().numpy() if r.masks is not None else None
-        for i, ((x0, y0, x1, y1), sc, c) in enumerate(zip(xyxy, conf, cls)):
-            x0, x1 = np.clip([x0, x1], 0, w - 1)
-            y0, y1 = np.clip([y0, y1], 0, h - 1)
-            m = masks[i] if masks is not None and masks[i].shape == (h, w) else None
-            if x1 - x0 > 2 and y1 - y0 > 2:
-                items.append(Box(float(x0), float(y0), float(x1), float(y1), float(sc), label_fn(int(c)), m))
-        return items
-
     def detect(self, images: dict[str, np.ndarray]) -> dict[str, list[Box]]:
         names = list(images)
         imgs = [images[n] for n in names]
@@ -242,19 +248,56 @@ class YoloeDetector:
         for n, img, rt, rg in zip(names, imgs, res_t, res_g):
             h, w = img.shape[:2]
             mine = self.classes.index(self.target[n])
-            items = self._boxes(rt, h, w, lambda c, mine=mine: 0 if c == mine else 1)
+            items = _segmentation_boxes(rt, h, w, lambda c, mine=mine: 0 if c == mine else 1)
             if rg is not None:
-                items += self._boxes(rg, h, w, lambda c: 1)
+                items += _segmentation_boxes(rg, h, w, lambda c: 1)
             boxes[n] = merge_duplicate_boxes(items)
         return boxes
 
 
-def make_detector(backend: str, queries: dict[str, str | list[str]], threshold: float, model_name: str | None = None):
-    """backend = "owlv2" 或 "yoloe"；model_name 空白 = 該 backend 的預設模型。"""
+class Sam31Detector:
+    """SAM 3.1 單幀文字分割，依各相機的查詢順序標記偵測結果。"""
+
+    def __init__(
+        self,
+        queries: dict[str, str | list[str]],
+        threshold: float = 0.1,
+        model_name: str = DEFAULT_SAM31_MODEL,
+        device: str = "cuda:0",
+    ) -> None:
+        path = os.path.expanduser(model_name)
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"SAM 3.1 權重不存在：{path}。請從 facebook/sam3.1 下載 sam3.1_multiplex.pt。")
+        try:
+            from ultralytics.models.sam import SAM3SemanticPredictor
+        except ImportError as exc:
+            raise ImportError("SAM 3.1 需要支援 sam3.1_multiplex.pt 的 Ultralytics。") from exc
+
+        self.queries = {name: [q] if isinstance(q, str) else list(q) for name, q in queries.items()}
+        self.predictor = SAM3SemanticPredictor(
+            overrides={"model": path, "conf": threshold, "device": device, "verbose": False, "save": False}
+        )
+
+    def detect(self, images: dict[str, np.ndarray]) -> dict[str, list[Box]]:
+        boxes = {}
+        for name, rgb in images.items():
+            bgr = np.ascontiguousarray(rgb[..., ::-1])
+            (result,) = self.predictor(source=bgr, text=self.queries[name])
+            h, w = rgb.shape[:2]
+            boxes[name] = merge_duplicate_boxes(_segmentation_boxes(result, h, w, int))
+        return boxes
+
+
+def make_detector(
+    backend: str, queries: dict[str, str | list[str]], threshold: float, model_name: str | None = None,
+) -> BottleDetector | YoloeDetector | Sam31Detector:
+    """model_name 空白時使用所選偵測器的預設權重。"""
     if backend == "yoloe":
         return YoloeDetector(queries, threshold, model_name or DEFAULT_YOLOE_MODEL)
     if backend == "owlv2":
         return BottleDetector(queries, threshold, model_name or DEFAULT_MODEL)
+    if backend == "sam3.1":
+        return Sam31Detector(queries, threshold, model_name or DEFAULT_SAM31_MODEL)
     raise ValueError(f"未知的偵測器 {backend!r}（可用：{', '.join(BACKENDS)}）")
 
 
@@ -296,7 +339,7 @@ def _detector_worker(conn, queries, threshold, model_name, backend="owlv2"):
 class AsyncDetector:
     """submit() 放最新一幀，latest() 取最新結果；推論在獨立行程，限制 max_hz。"""
 
-    def __init__(self, queries: dict[str, str], threshold: float = 0.15, model_name: str | None = None,
+    def __init__(self, queries: dict[str, str | list[str]], threshold: float = 0.15, model_name: str | None = None,
                  max_hz: float = 10.0, startup_timeout_s: float = 300.0, backend: str = "owlv2"):
         if backend not in BACKENDS:
             raise ValueError(f"未知的偵測器 {backend!r}（可用：{', '.join(BACKENDS)}）")
@@ -382,7 +425,7 @@ class AsyncDetector:
 def box_depth_m(det: Detection, box: Box, frac: float = 0.3) -> float | None:
     """框中央 frac 比例區域內有效深度的中位數 (m)。
 
-    有分割遮罩（YOLOE-seg）時只取中央區域裡「瓶子的像素」，背景（桌面、托盤、後方物體）不會混進來；
+    有分割遮罩時只取中央區域裡「瓶子的像素」，背景（桌面、托盤、後方物體）不會混進來；
     中央區域裡瓶子像素太少（例如框被切到），改用整個遮罩。
     """
     if det.depth_m is None:
