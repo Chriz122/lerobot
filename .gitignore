@@ -81,7 +81,6 @@ coverage.xml
 ### Logs & Temporary Files ###
 logs/
 tmp/
-openarm_src/grasp/runs/*/summary.txt
 *.log
 *.csv
 *.png
@@ -169,6 +168,7 @@ wandb/
 # Data folders
 data/
 outputs/
+runs/
 
 # Translations
 *.mo
