@@ -67,29 +67,6 @@ DEFAULT_MAX_STEP_DEG = float(os.environ.get("OPENARM_MAX_STEP_DEG", "4.0"))     
 DEFAULT_MAX_STEP_GRIPPER_DEG = float(os.environ.get("OPENARM_MAX_STEP_GRIPPER", "15.0")) # 每拍夾爪最大容許移動度數
 STEP_GUARD_WARN_THROTTLE_S = float(os.environ.get("OPENARM_WARN_THROTTLE_S", "2.0"))      # 告警節流間隔 (秒)
 
-# 托盤槽位放置與夾爪擾動參數 / Slot placement & perturbation tunables
-DEFAULT_SLOT_NOISE_ENABLE = os.environ.get("OPENARM_SLOT_NOISE", "1") != "0"
-DEFAULT_SLOT_MAX_XY_MM = float(os.environ.get("OPENARM_SLOT_MAX_XY_MM", "4.0"))
-DEFAULT_SLOT_MAX_Z_MM = float(os.environ.get("OPENARM_SLOT_MAX_Z_MM", "1.0"))
-DEFAULT_SLOT_MAX_YAW_DEG = float(os.environ.get("OPENARM_SLOT_MAX_YAW_DEG", "2.5"))
-
-DEFAULT_GRIPPER_MIN_DEG = float(os.environ.get("OPENARM_SLOT_GRIPPER_MIN_DEG", "30.0"))
-DEFAULT_GRIPPER_MAX_DEG = float(os.environ.get("OPENARM_SLOT_GRIPPER_MAX_DEG", "60.0"))
-DEFAULT_GRIPPER_SIGMA_DEG = float(os.environ.get("OPENARM_SLOT_GRIPPER_SIGMA_DEG", "10.0"))
-
-# 任務與槽位示教參數 / Task & Slot Teaching tunables
-DEFAULT_TASK_NAME = os.environ.get("OPENARM_TASK_NAME", "teabag_4slots")
-DEFAULT_SLOTS_COUNT = int(os.environ.get("OPENARM_SLOTS_COUNT", "4"))
-DEFAULT_APPROACH_OFFSET_DEG = float(os.environ.get("OPENARM_APPROACH_OFFSET_DEG", "12.0"))
-DEFAULT_SLOT_FILENAME = "tray_slots.json"
-
-# 軌跡生成與時間參數 / Trajectory Planning & Timing tunables
-DEFAULT_TRAJ_FPS = int(os.environ.get("OPENARM_TRAJ_FPS", "30"))
-DEFAULT_TRANSIT_TIME_S = float(os.environ.get("OPENARM_TRANSIT_TIME_S", "1.2"))
-DEFAULT_PLACE_TIME_S = float(os.environ.get("OPENARM_PLACE_TIME_S", "0.8"))
-DEFAULT_RELEASE_TIME_S = float(os.environ.get("OPENARM_RELEASE_TIME_S", "0.4"))
-DEFAULT_RETRACT_TIME_S = float(os.environ.get("OPENARM_RETRACT_TIME_S", "0.8"))
-
 # 硬體連線與 CAN 埠號參數 / Hardware Connection & CAN ports
 DEFAULT_LEADER_ID = os.environ.get("OPENARM_LEADER_ID", "bi_leader")
 DEFAULT_FOLLOWER_ID = os.environ.get("OPENARM_FOLLOWER_ID", "bi_follower")

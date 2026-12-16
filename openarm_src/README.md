@@ -7,7 +7,6 @@
 - **雙向力回饋 (Bilateral Teleoperation)**：從臂夾爪受力即時反射回傳至主臂握把，提供觸覺力回饋感知。
 - **DAgger 即時鏡像跟隨 (Leader Tracking)**：自主推論期間主臂鏡像跟隨從臂，操作員隨時接管修正無落差。
 - **動作跳變防護器 (Step Jump Guard)**：單步速率限幅器 (Rate Limiter)，防止接管瞬間、斷訊或模型幻覺造成的高速甩動爆衝。
-- **托盤槽位示教與切換式混合錄製 (Hybrid Teleop + Script)**：人類專注手動抓取，鍵盤一鍵觸發工整自動放置，搭配笛卡爾空間微擾動機制，顯著提升資料集品質。
 - **WebRTC 影像串流與力矩監控**：可從瀏覽器觀看相機畫面，並在終端機查看夾爪馬達力矩。
 
 ---
@@ -22,12 +21,9 @@
    - [3. 純遙操作模式 (teleoperate)](#3-純遙操作模式-teleoperate)
    - [4. 一般資料集錄製 (record)](#4-一般資料集錄製-record)
    - [5. 人機協同 DAgger / HIL 評估與示範 (rollout)](#5-人機協同-dagger--hil-評估與示範-rollout)
-   - [6. 托盤槽位 Waypoint 示教器 (teach-slots)](#6-托盤槽位-waypoint-示教器-teach-slots)
-   - [7. 切換式混合錄製 (record-hybrid)](#7-切換式混合錄製-record-hybrid)
 3. [進階機制深入解析](#進階機制深入解析)
    - [DAgger 狀態機切換流程](#dagger-狀態機切換流程)
    - [動作防跳變保護機制 (Step Jump Guard)](#動作防跳變保護機制-step-jump-guard)
-   - [末端笛卡爾空間受控擾動機制 (Cartesian Perturbation)](#末端笛卡爾空間受控擾動機制-cartesian-perturbation)
 
 ---
 
@@ -79,23 +75,7 @@
 | `OPENARM_LEADER_TRACK` | 布林值 | `1` (開啟) | DAgger 推論時 Leader 是否即時鏡像跟隨 Follower |
 | `OPENARM_PROFILE` | 布林值 | `1` (開啟) | 是否每 5 秒印出主控制迴圈各步驟耗時剖析 |
 
-### 4. 托盤槽位示教與末端受控擾動 (Hybrid Task & Perturbation)
-
-| 環境變數 | 型別 | 預設值 | 說明 |
-| :--- | :---: | :---: | :--- |
-| `OPENARM_TASK_NAME` | 字串 | `"teabag_4slots"` | 預設任務名稱，對應 `openarm_src/tasks/<task>/` |
-| `OPENARM_SLOTS_COUNT` | 整數 | `4` | 預設示教槽位數量 |
-| `OPENARM_APPROACH_OFFSET_DEG` | 浮點數 | `12.0` | Approach 上方點相對於 Place 點之關節抬升度數 |
-| `OPENARM_TRAJ_FPS` | 整數 | `30` | 混合錄製軌跡控制與記錄頻率 (FPS) |
-| `OPENARM_SLOT_NOISE` | 布林值 | `1` (開啟) | 混合錄製執行 Script 放置時是否施加笛卡爾空間受控微擾 |
-| `OPENARM_SLOT_MAX_XY_MM` | 浮點數 | `4.0` | 末端水平平面 (XY) 最大隨機位移擾動半徑 (mm) |
-| `OPENARM_SLOT_MAX_Z_MM` | 浮點數 | `1.0` | 末端垂直高度 (Z) 最大向上隨機位移 (mm，向下嚴格為 0) |
-| `OPENARM_SLOT_MAX_YAW_DEG` | 浮點數 | `2.5` | 夾爪末端最大隨機 Yaw 偏擺旋轉角度 (度) |
-| `OPENARM_SLOT_GRIPPER_MIN_DEG` | 浮點數 | `30.0` | 夾爪張開基準角度與高斯截斷下限 (度) |
-| `OPENARM_SLOT_GRIPPER_MAX_DEG` | 浮點數 | `60.0` | 夾爪張開高斯截斷上限 (度) |
-| `OPENARM_SLOT_GRIPPER_SIGMA_DEG`| 浮點數 | `10.0` | 夾爪張開半常態分佈標準差 (度) |
-
-### 5. CAN 匯流排管理與通訊硬體
+### 4. CAN 匯流排管理與通訊硬體
 
 | 環境變數 | 型別 | 預設值 | 說明 |
 | :--- | :---: | :---: | :--- |
@@ -184,7 +164,7 @@ python openarm_gc.py teleoperate \
 
 - **力回饋雙向控制**：附加 `--bilateral=true` 即可啟動夾爪阻力反饋。
 - **夾爪馬達監控**：遙控時附加 `--force-monitor`，即可在終端機查看夾爪角度與馬達回傳力矩。
-- **關掉主臂重力補償**：附加 `--gc=false`（或 `--no-gc`）。主臂只剩阻尼，放手會慢慢掉下來，要用手扶著。`record` / `record-hybrid` / `teleoperate` / `rollout` 都可用。
+- **關掉主臂重力補償**：附加 `--gc=false`（或 `--no-gc`）。主臂只剩阻尼，放手會慢慢掉下來，要用手扶著。`record` / `teleoperate` / `rollout` 都可用。
 - **錄製前不回 home**：附加 `--no-home`（等同 `--home-at=none`），每集開錄前不把主臂/從臂移到 `reset.json` 的起始姿態，直接從目前姿態開始錄。
 
 ---
@@ -242,71 +222,12 @@ python openarm_gc.py rollout \
   --teleop.right_arm_config.port=can3 \
   --teleop.id=bi_leader \
   --dataset.repo_id=my_org/openarm_hil \
-  --dataset.single_task="Put the tea bag on the plate." \
+  --dataset.single_task="Put the object on the plate." \
   --dataset.fps=30 \
   --dataset.episode_time_s=300 \
   --dataset.reset_time_s=15 \
   --dataset.encoder_threads=2 \
   --dataset.rgb_encoder.vcodec=h264 \
-  --dataset.push_to_hub=false \
-  --display_data=false \
-  --fps=30 \
-  --interpolation_multiplier=2
-```
-
----
-
-### 6. 托盤槽位 Waypoint 示教器 (`teach-slots`)
-
-透過 Leader 重力補償直接拖曳手臂至各槽位貼盤位置，按下 `Enter` 自動計算 Approach、Place、Release、Retract 點並存成任務設定檔：
-
-啟動後會先讀取 `openarm_src/reset.json`，並在錄製槽位前將 Follower 與
-Leader 移到該起始姿態；未啟用 Follower 時，程式會要求操作員手動將 Leader
-移到同一位置。`record` 每集開始 homing 時也會讀取同一份檔案。
-
-```bash
-# 示教 teabag_4slots 任務的 4 個槽位，並更新 openarm_src/reset.json
-python openarm_gc.py teach-slots \
-  --task teabag_4slots \
-  --slots 4 \
-  --approach-offset-deg 12.0 \
-  --robot.type=bi_openarm_follower \
-  --robot.left_arm_config.port=can1 \
-  --robot.left_arm_config.side=left \
-  --robot.right_arm_config.port=can0 \
-  --robot.right_arm_config.side=right \
-  --robot.id=bi_follower \
-  --teleop.type=bi_openarm_leader \
-  --teleop.left_arm_config.port=can2 \
-  --teleop.right_arm_config.port=can3 \
-  --teleop.id=bi_leader
-```
-
----
-
-### 7. 切換式混合錄製 (`record-hybrid`)
-
-操作員專注於手動 Teleop 抓取物件，抓穩後按下槽位鍵（`1`~`4` 或 `Space`），系統自動以工整平滑軌跡放至指定槽位，隨後無縫交回控制權：
-
-```bash
-python openarm_gc.py record-hybrid \
-  --task teabag_4slots \
-  --robot.type=bi_openarm_follower \
-  --robot.left_arm_config.port=can1 \
-  --robot.left_arm_config.side=left \
-  --robot.right_arm_config.port=can0 \
-  --robot.right_arm_config.side=right \
-  --robot.id=bi_follower \
-  --robot.cameras='{"ego": {"type": "intelrealsense", "serial_number_or_name": "239222300027", "width": 640, "height": 480, "fps": 30}, "wrist_left": {"type": "intelrealsense", "serial_number_or_name": "353322271140", "width": 424, "height": 240, "fps": 30}, "wrist_right": {"type": "intelrealsense", "serial_number_or_name": "353322271542", "width": 424, "height": 240, "fps": 30}}' \
-  --teleop.type=bi_openarm_leader \
-  --teleop.left_arm_config.port=can2 \
-  --teleop.right_arm_config.port=can3 \
-  --teleop.id=bi_leader \
-  --dataset.repo_id=my_org/openarm_hybrid \
-  --dataset.single_task="Pick up the tea bag and place it into the designated tray slot." \
-  --dataset.fps=30 \
-  --dataset.episode_time_s=180 \
-  --dataset.reset_time_s=10 \
   --dataset.push_to_hub=false \
   --display_data=false \
   --fps=30 \
@@ -337,14 +258,3 @@ python openarm_gc.py record-hybrid \
 2. **單步速率限幅 (Rate Limiting)**：
    $$\Delta q_i = \text{clamp}(q_i^{\text{target}} - q_i^{\text{last}}, -\text{limit}, +\text{limit})$$
    關節預設限制 $4.0^\circ/\text{tick}$ (相當於 $120^\circ/\text{s}$)，夾爪限制 $15.0^\circ/\text{tick}$。超限時進行截斷並啟用警告節流。
-
----
-
-### 末端笛卡爾空間受控擾動機制 (Cartesian Perturbation)
-
-若直接對 7 個關節施加隨機角度，幾何槓桿效應會使末端位移放大至數公分而偏出格子。因此系統透過 Pinocchio 逆運動學直接在末端笛卡爾空間進行受控擾動：
-- **水平位移 (XY 平面)**：$\sqrt{\Delta x^2 + \Delta y^2} \le 4.0\text{ mm}$。
-- **垂直高度 (Z 軸)**：$\Delta z \in [0.0, +1.0\text{ mm}]$ (**嚴格禁止向下**，防止下壓撞擊托盤)。
-- **末端偏角 (Yaw)**：$|\Delta \text{yaw}| \le 2.5^\circ$ (Roll 與 Pitch 嚴格保持水平)。
-- **夾爪開度 (Gripper)**：以 $30.0^\circ$ 為基準進行半常態分佈抽樣，嚴格不低於 $30.0^\circ$，上限截斷至 $60.0^\circ$。
-- **通道一致性**：Approach、Place、Retract 共享相同的水平位移量，確保垂直下刀與抬升通道筆直，絕不刮碰托盤壁。

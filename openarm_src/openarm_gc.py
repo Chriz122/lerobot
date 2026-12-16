@@ -30,7 +30,7 @@ logger = logging.getLogger("openarm_gc")
 
 def main():
     configure_logging()
-    valid_modes = ("record", "teleoperate", "rollout", "check", "home", "teach-slots", "record-hybrid")
+    valid_modes = ("record", "teleoperate", "rollout", "check", "home")
     if len(sys.argv) < 2 or sys.argv[1] not in valid_modes:
         print(__doc__)
         sys.exit(1)

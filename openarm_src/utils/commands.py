@@ -266,27 +266,6 @@ def parse_gc_home_flags(args: list[str]) -> list[str]:
     return cleaned
 
 
-def parse_task_slot_flags(args: list[str]) -> tuple[str | None, list[str]]:
-    """從命令列參數中解析並抽離 --task 與 --slots 參數。"""
-    cleaned = []
-    task_or_path = None
-    i = 0
-    while i < len(args):
-        arg = args[i]
-        if arg.startswith("--task=") or arg.startswith("-task="):
-            task_or_path = arg.split("=", 1)[1].strip()
-        elif arg.startswith("--slots=") or arg.startswith("-slots="):
-            task_or_path = arg.split("=", 1)[1].strip()
-        elif arg in ("--task", "-task", "--slots", "-slots"):
-            if i + 1 < len(args) and not args[i + 1].startswith("-"):
-                task_or_path = args[i + 1].strip()
-                i += 1
-        else:
-            cleaned.append(arg)
-        i += 1
-    return task_or_path, cleaned
-
-
 def run_cli_mode(mode: str, rest: list[str]):
     if mode == "check":
         run_check(rest)
@@ -294,13 +273,9 @@ def run_cli_mode(mode: str, rest: list[str]):
     if mode == "home":
         run_home(rest)
         return
-    if mode == "teach-slots":
-        from openarm_src.utils.slot_teacher import run_teach_slots
-        run_teach_slots(rest)
-        return
+    if mode not in ("record", "rollout", "teleoperate"):
+        raise ValueError(f"Unknown OpenArm mode: {mode}")
 
-    # 解析並抽離 --task / --slots
-    task_or_path, rest = parse_task_slot_flags(rest)
     # 解析並抽離 --gc=false / --no-home
     rest = parse_gc_home_flags(rest)
 
@@ -311,15 +286,7 @@ def run_cli_mode(mode: str, rest: list[str]):
     cleaned_rest = parse_force_monitor_flag(cleaned_rest)
 
     install_patches()
-    if mode == "record-hybrid":
-        sys.argv = ["lerobot-record"] + cleaned_rest
-        from lerobot.scripts import lerobot_record
-        from openarm_src.utils.hybrid_recorder import patch_hybrid_record
-
-        patch_record_loop(lerobot_record)
-        patch_hybrid_record(lerobot_record, task_or_path=task_or_path)
-        lerobot_record.main()
-    elif mode == "record":
+    if mode == "record":
         sys.argv = [f"lerobot-{mode}"] + cleaned_rest
         from lerobot.scripts import lerobot_record
 
