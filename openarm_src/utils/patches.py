@@ -9,10 +9,8 @@ import time
 import openarm_src.utils.config as config_mod
 from openarm_src.utils.config import (
     ARM_JOINTS,
-    DEFAULT_ARDUINO_PORT,
     DEFAULT_FF_SIGN,
     DEFAULT_FORCE_FEEDBACK_LIMIT,
-    DEFAULT_FORCE_MONITOR_ENABLE,
     DEFAULT_HOME_PATH,
     DEFAULT_LEADER_SIDE,
     DEFAULT_LEADER_TRACK_ENABLE,
@@ -504,18 +502,6 @@ def patch_teleop_loop(module):
         streamer = get_webrtc_streamer(port=port)
         streamer.start()
 
-    arduino_reader = None
-    if DEFAULT_FORCE_MONITOR_ENABLE:
-        arduino_port = DEFAULT_ARDUINO_PORT
-        if arduino_port:
-            try:
-                from openarm_src.test.test_gripper_force import ArduinoReader
-                arduino_reader = ArduinoReader(port=arduino_port)
-                arduino_reader.start()
-                logger.info("[teleop] 已連線 Arduino 壓力感測器 (%s)", arduino_port)
-            except Exception as e:
-                logger.warning("[teleop] Arduino 連線失敗: %s", e)
-
     orig = module.teleop_loop
 
     def teleop_loop(*args, **kwargs):
@@ -528,8 +514,8 @@ def patch_teleop_loop(module):
         if robot is not None and teleop is not None:
             bind_force_feedback(robot, teleop)
 
-        # 掛載實時力矩與 Arduino 壓力印出
-        if DEFAULT_FORCE_MONITOR_ENABLE and robot is not None:
+        orig_send_action = None
+        if config_mod.DEFAULT_FORCE_MONITOR_ENABLE and robot is not None:
             orig_send_action = robot.send_action
             last_print_t = [0.0]
 
@@ -553,11 +539,6 @@ def patch_teleop_loop(module):
                             if pfx == "":
                                 break
 
-                        # 取得 Arduino 感測器電壓/力量
-                        if arduino_reader is not None:
-                            raw, volt, _ = arduino_reader.get_latest()
-                            parts.append(f"SY40電壓={volt:5.2f}V (RAW={raw:4.0f})")
-
                         if parts:
                             print("\r[Force] " + " | ".join(parts) + "   ", end="", flush=True)
                     except Exception:
@@ -569,8 +550,8 @@ def patch_teleop_loop(module):
         try:
             return orig(*args, **kwargs)
         finally:
-            if arduino_reader is not None:
-                arduino_reader.stop()
+            if orig_send_action is not None:
+                robot.send_action = orig_send_action
 
     module.teleop_loop = teleop_loop
 

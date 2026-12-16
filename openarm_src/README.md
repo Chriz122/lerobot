@@ -8,7 +8,7 @@
 - **DAgger 即時鏡像跟隨 (Leader Tracking)**：自主推論期間主臂鏡像跟隨從臂，操作員隨時接管修正無落差。
 - **動作跳變防護器 (Step Jump Guard)**：單步速率限幅器 (Rate Limiter)，防止接管瞬間、斷訊或模型幻覺造成的高速甩動爆衝。
 - **托盤槽位示教與切換式混合錄製 (Hybrid Teleop + Script)**：人類專注手動抓取，鍵盤一鍵觸發工整自動放置，搭配笛卡爾空間微擾動機制，顯著提升資料集品質。
-- **WebRTC 影像串流與感測器監控**：支援瀏覽器遠端實時觀看相機畫面與 Arduino 壓力感測器力矩印出。
+- **WebRTC 影像串流與力矩監控**：可從瀏覽器觀看相機畫面，並在終端機查看夾爪馬達力矩。
 
 ---
 
@@ -106,8 +106,7 @@
 | `OPENARM_ENABLE_RETRY` | 整數 | `3` | 開啟力矩時馬達確認連線重試次數 |
 | `OPENARM_WEBRTC` | 布林值 | `0` (關閉) | 是否開啟 WebRTC 實時影像串流伺服器 |
 | `OPENARM_WEBRTC_PORT` | 整數 | `8080` | WebRTC 服務通訊埠 |
-| `OPENARM_FORCE_MONITOR` | 布林值 | `0` (關閉) | 是否在終端機實時印出夾爪力矩與壓力感測器數值 |
-| `OPENARM_ARDUINO_PORT` | 字串 | `None` | (選填) Arduino 壓力感測器序列埠 (如 `/dev/ttyACM0`) |
+| `OPENARM_FORCE_MONITOR` | 布林值 | `0` (關閉) | 是否在終端機實時印出夾爪馬達角度與力矩 |
 
 ---
 
@@ -184,7 +183,7 @@ python openarm_gc.py teleoperate \
 ```
 
 - **力回饋雙向控制**：附加 `--bilateral=true` 即可啟動夾爪阻力反饋。
-- **壓力感測器即時監控**：附加 `--force-monitor --arduino-port=/dev/ttyACM0` 即可在終端機實時印出 SY40 電壓與力矩。
+- **夾爪馬達監控**：遙控時附加 `--force-monitor`，即可在終端機查看夾爪角度與馬達回傳力矩。
 - **關掉主臂重力補償**：附加 `--gc=false`（或 `--no-gc`）。主臂只剩阻尼，放手會慢慢掉下來，要用手扶著。`record` / `record-hybrid` / `teleoperate` / `rollout` 都可用。
 - **錄製前不回 home**：附加 `--no-home`（等同 `--home-at=none`），每集開錄前不把主臂/從臂移到 `reset.json` 的起始姿態，直接從目前姿態開始錄。
 

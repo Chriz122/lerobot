@@ -137,7 +137,6 @@ DEFAULT_GRIPPER_KP = float(os.environ["OPENARM_GRIPPER_KP"]) if os.environ.get("
 DEFAULT_WEBRTC_ENABLE = os.environ.get("OPENARM_WEBRTC", "0") == "1"
 DEFAULT_WEBRTC_PORT = int(os.environ.get("OPENARM_WEBRTC_PORT", "8080"))
 DEFAULT_FORCE_MONITOR_ENABLE = os.environ.get("OPENARM_FORCE_MONITOR", "0") == "1"
-DEFAULT_ARDUINO_PORT = os.environ.get("OPENARM_ARDUINO_PORT", None)
 
 # 重力補償與力回饋通用擴充
 DEFAULT_CONTROL_HZ = float(os.environ.get("OPENARM_CONTROL_HZ", str(CONTROL_HZ)))
