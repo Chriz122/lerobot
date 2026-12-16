@@ -39,6 +39,7 @@ def test_sam31_keeps_camera_queries_and_aligned_masks(tmp_path: Path, monkeypatc
         def __init__(self, overrides: dict) -> None:
             assert overrides["model"] == str(weights)
             assert overrides["conf"] == 0.2
+            assert overrides["imgsz"] == 644
 
         def __call__(self, *, source: np.ndarray, text: list[str]) -> list[SimpleNamespace]:
             prompts.append(text)
@@ -168,3 +169,28 @@ def test_mask_roundtrip_through_pipe():
     assert _unpack_mask(_pack_mask(None)) is None
     back = _unpack_mask(_pack_mask(mask))
     assert back.dtype == bool and np.array_equal(back, mask)
+
+
+def test_sam_returns_one_wrist_at_a_time_and_refreshes_pending_frames() -> None:
+    import threading
+
+    from openarm_src.grasp.detector import AsyncDetector
+
+    detector = AsyncDetector.__new__(AsyncDetector)
+    detector.backend = "sam3.1"
+    detector._lock = threading.Lock()
+    detector._wake = threading.Event()
+    detector._pending = {}
+    detector._frame_ids = {}
+    image = np.zeros((4, 4, 3), dtype=np.uint8)
+    detector.submit("left", image, None)
+    detector.submit("right", image, None)
+    detector._wake.clear()
+    assert list(detector._take_batch()) == ["left"]
+    assert detector._wake.is_set()
+    detector.submit("left", image, None)
+    detector.submit("right", image, None, captured_at=42.0)
+    batch = detector._take_batch()
+    assert list(batch) == ["right"]
+    assert batch["right"].t == 42.0
+    assert list(detector._take_batch()) == ["left"]

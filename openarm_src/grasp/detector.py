@@ -16,6 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
+import cv2
 import numpy as np
 
 if TYPE_CHECKING:
@@ -28,6 +29,14 @@ DEFAULT_MODEL = "google/owlv2-base-patch16-ensemble"
 DEFAULT_YOLOE_MODEL = "~/models/yoloe/yoloe-26s-seg.pt"
 DEFAULT_SAM31_MODEL = "~/models/sam3.1/sam3.1_multiplex.pt"
 BACKENDS = ("owlv2", "yoloe", "sam3.1")
+
+
+def mask_centroid(mask: np.ndarray) -> np.ndarray:
+    """Return the image-area centroid in raw pixel coordinates."""
+    moments = cv2.moments(mask.astype(np.uint8), binaryImage=True)
+    if not moments["m00"]:
+        raise ValueError("Detector returned an empty bottle mask.")
+    return np.array([moments["m10"], moments["m01"]]) / moments["m00"]
 
 
 @dataclass
@@ -57,6 +66,7 @@ class Detection:
     boxes: list[Box]
     depth_m: np.ndarray | None = None         # HxW (m)，與彩色影像像素對齊（D405）
     image_hw: tuple[int, int] = (0, 0)
+    rgb: np.ndarray | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -275,7 +285,15 @@ class Sam31Detector:
 
         self.queries = {name: [q] if isinstance(q, str) else list(q) for name, q in queries.items()}
         self.predictor = SAM3SemanticPredictor(
-            overrides={"model": path, "conf": threshold, "device": device, "verbose": False, "save": False}
+            overrides={
+                "model": path,
+                "conf": threshold,
+                "device": device,
+                # SAM 3.1 uses stride 14 and would round the default 640 to 644 on every frame.
+                "imgsz": 644,
+                "verbose": False,
+                "save": False,
+            }
         )
 
     def detect(self, images: dict[str, np.ndarray]) -> dict[str, list[Box]]:
@@ -370,11 +388,12 @@ class AsyncDetector:
         self._thread = threading.Thread(target=self._run, daemon=True, name=f"{backend}-io")
         self._thread.start()
 
-    def submit(self, camera: str, rgb: np.ndarray, depth_m: np.ndarray | None) -> None:
+    def submit(self, camera: str, rgb: np.ndarray, depth_m: np.ndarray | None,
+               *, captured_at: float | None = None) -> None:
         with self._lock:
             fid = self._frame_ids.get(camera, 0) + 1
             self._frame_ids[camera] = fid
-            self._pending[camera] = _Pending(fid, time.perf_counter(), rgb, depth_m)
+            self._pending[camera] = _Pending(fid, time.perf_counter() if captured_at is None else captured_at, rgb, depth_m)
         self._wake.set()
 
     def latest(self, camera: str) -> Detection | None:
@@ -393,6 +412,20 @@ class AsyncDetector:
         if self._proc.is_alive():
             self._proc.terminate()
 
+    def _take_batch(self) -> dict[str, _Pending]:
+        with self._lock:
+            if self.backend == "sam3.1" and self._pending:
+                # SAM runs images serially. Return each result immediately and take
+                # the next wrist's newest frame only when the worker is available.
+                # Replacing a pending frame preserves its camera's FIFO position.
+                camera = next(iter(self._pending))
+                frame = self._pending.pop(camera)
+                if self._pending:
+                    self._wake.set()
+                return {camera: frame}
+            batch, self._pending = self._pending, {}
+            return batch
+
     def _run(self) -> None:
         last = 0.0
         while not self._stop.is_set():
@@ -401,8 +434,9 @@ class AsyncDetector:
             wait = self.min_period - (time.perf_counter() - last)
             if wait > 0:
                 time.sleep(wait)
-            with self._lock:
-                batch, self._pending = self._pending, {}
+            if self._stop.is_set():
+                return
+            batch = self._take_batch()
             if not batch:
                 continue
             last = t0 = time.perf_counter()
@@ -410,7 +444,8 @@ class AsyncDetector:
                 self._conn.send({n: p.rgb for n, p in batch.items()})
                 status, out = self._conn.recv()
             except (EOFError, OSError, BrokenPipeError):
-                logger.error("[IBVS] %s 偵測行程已結束", self.backend)
+                if not self._stop.is_set():
+                    logger.error("[IBVS] %s 偵測行程已結束", self.backend)
                 return
             if status != "ok":
                 logger.error("[IBVS] %s 偵測失敗：%s", self.backend, out)
@@ -419,10 +454,10 @@ class AsyncDetector:
             with self._lock:
                 for n, p in batch.items():
                     boxes = [Box(*b[:6], mask=_unpack_mask(b[6])) for b in out.get(n, [])]
-                    self._results[n] = Detection(n, p.frame_id, p.t, boxes, p.depth_m, p.rgb.shape[:2])
+                    self._results[n] = Detection(n, p.frame_id, p.t, boxes, p.depth_m, p.rgb.shape[:2], rgb=p.rgb)
 
 
-def box_depth_m(det: Detection, box: Box, frac: float = 0.3) -> float | None:
+def box_depth_m(det: Detection, box: Box, frac: float = 0.3, *, center: np.ndarray | None = None) -> float | None:
     """框中央 frac 比例區域內有效深度的中位數 (m)。
 
     有分割遮罩時只取中央區域裡「瓶子的像素」，背景（桌面、托盤、後方物體）不會混進來；
@@ -430,7 +465,7 @@ def box_depth_m(det: Detection, box: Box, frac: float = 0.3) -> float | None:
     """
     if det.depth_m is None:
         return None
-    c = box.center
+    c = box.center if center is None else center
     hw = box.size * frac / 2.0
     y0, y1 = int(max(c[1] - hw[1], 0)), int(min(c[1] + hw[1] + 1, det.depth_m.shape[0]))
     x0, x1 = int(max(c[0] - hw[0], 0)), int(min(c[0] + hw[0] + 1, det.depth_m.shape[1]))

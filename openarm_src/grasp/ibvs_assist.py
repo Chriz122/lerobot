@@ -1,15 +1,15 @@
 """
-ibvs_assist：ACT 推論中，某支手臂的腕部相機看到瓶子就由 IBVS 接手夾取，夾完交回 ACT 放置。
+ibvs_assist：腕部 IBVS 夾取並交回 ACT 搬運與放置。
 
-以 lerobot-rollout 的第三方策略註冊（--strategy.type=ibvs_assist），不修改 LeRobot 原始碼。
+以 lerobot-rollout 的第三方策略註冊（--strategy.type=ibvs_assist）。
 import 本模組即完成註冊；rollout_home.py 會自動 import。
 
-每支手臂各自觸發、互不打斷：
+每支手臂各自判斷接手條件：
 - 另一支手臂照常吃 ACT 的命令；接手的手臂命令被 IBVS 覆寫。
-- 每次 rollout 每支手臂只接手一次（夾完或中止都交回 ACT）。
+- 每次 rollout 每支手臂只接手一次，夾取完成或中止後交回 ACT。
 - 交回時重置 ACT 的動作佇列，讓它從目前姿態重新規劃。
 
-需要先用 bottle_teach.py 為每支手臂產生 teach_<side>.json（期望特徵 + 手眼旋轉）。
+以夾爪幾何和腕部 RGB-D 做免示教 XYZ 伺服。
 """
 from __future__ import annotations
 
@@ -26,8 +26,7 @@ from lerobot.rollout.strategies.base import BaseStrategy
 from lerobot.rollout.strategies.core import send_next_action
 from lerobot.utils.cycle_timer import CycleTimer
 
-from .detector import DEFAULT_MODEL, DEFAULT_SAM31_MODEL, DEFAULT_YOLOE_MODEL
-
+from .detector import DEFAULT_MODEL, DEFAULT_SAM31_MODEL, DEFAULT_YOLOE_MODEL, AsyncDetector
 logger = logging.getLogger(__name__)
 
 GRASP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -39,9 +38,11 @@ class IbvsAssistStrategyConfig(RolloutStrategyConfig):
     """--strategy.type=ibvs_assist 的參數（皆為 --strategy.<name>）。"""
 
     arms: str = "left,right"
-    teach_dir: str = GRASP_DIR
+    pregrasp_m: float = 0.10           # 夾爪中心到瓶軸的預抓距離
+    handeye_left: str = ""
+    handeye_right: str = ""
     observe_only: bool = False          # 只偵測、印出何時會接手，不覆寫任何命令（第一次上機先用這個）
-    detector: str = "owlv2"             # OWLv2、YOLOE-26-seg 或 SAM 3.1
+    detector: str = "yoloe"             # OWLv2、YOLOE-26-seg 或 SAM 3.1
     detector_model: str = DEFAULT_MODEL
     yoloe_model: str = DEFAULT_YOLOE_MODEL
     sam31_model: str = DEFAULT_SAM31_MODEL
@@ -54,21 +55,12 @@ class IbvsAssistStrategyConfig(RolloutStrategyConfig):
     min_policy_time_s: float = 1.0      # rollout 開始後至少這麼久才允許接手
     gain: float = 1.5
     max_speed_m_s: float = 0.04
+    ibvs_speed_scale: float = 1.0       # 夾取的移動與夾爪速度倍率
     lift_m: float = 0.05                # 交回 ACT 前往上抬多少（夾到後、中止時都會抬）
-    center_u: bool = True               # 瓶子水平置中到畫面中心；false = 對準示教時瓶子所在的 u
-    extra_depth_m: float = 0.015        # 比示教位置再往前深入多少才閉合（夾太淺會滑掉）
-    extra_depth_left_m: float | None = None   # 只給左臂的 extra_depth_m（空白 = 用 extra_depth_m）
-    extra_depth_right_m: float | None = None  # 只給右臂的 extra_depth_m
-    retreat_up_deg: float = 35.0        # 太近時往後上方退的仰角
-    retreat_min_depth_m: float = 0.07   # 太近時：深度 < 這個值或看不到瓶子才繼續後退
     trigger_max_px: float = 120.0       # 觸發時瓶子框中心離 s* 最多幾 px（畫面裡有別支手臂的瓶子時很重要）
     track_gate_m: float = 0.04          # 接手後只追鎖定的那支瓶子：框的瓶子點離鎖定位置（水平）最多幾 m
-    query_left: str = ""                # 左臂要找的瓶子（空白 = 用示教檔的 query），例如 "coca cola bottle"
+    query_left: str = ""                # 左臂要找的瓶子（預設 bottle），例如 "coca cola bottle"
     query_right: str = ""               # 右臂要找的瓶子，例如 "blue bottle"
-    orient_axes: str = "roll,pitch,yaw"  # 伺服時修正哪些姿態軸；空字串 = 只平移（舊行為）
-    axis_source: str = "gravity"        # roll / pitch 的瓶軸來源：gravity（瓶子直立，不需相機校正）或 depth（深度擬合）
-    orient_tol_deg: float = 1.0         # 姿態誤差都小於這個值才下降
-    max_rot_speed_deg_s: float = 15.0
     # 交回 ACT 時 ACT 第一拍常和目前姿態差 10° 以上：該手臂的 step_guard 每拍上限從 handback_start_step_deg
     # 漸增回原本的上限（OPENARM_MAX_STEP_DEG，預設 4°），歷時 handback_ramp_s 秒。0 = 不額外限速
     handback_ramp_s: float = 2.0
@@ -80,12 +72,13 @@ class IbvsAssistStrategyConfig(RolloutStrategyConfig):
 
 class IbvsAssistStrategy(BaseStrategy):
     def setup(self, ctx: RolloutContext) -> None:
-        super().setup(ctx)
-        from .detector import AsyncDetector
         from .kinematics import ArmModel
-        from .servo import ArmGraspServo, ServoConfig, TaughtTarget
+        from .servo import ArmGraspServo, GeometricTarget, ServoConfig
 
         cfg: IbvsAssistStrategyConfig = self.config
+        if not 0 < cfg.ibvs_speed_scale <= 1:
+            raise ValueError("ibvs_speed_scale must be in (0, 1].")
+        super().setup(ctx)
         self._attach_log_file()
         robot = ctx.hardware.robot_wrapper.inner
         self._robot = robot
@@ -93,53 +86,42 @@ class IbvsAssistStrategy(BaseStrategy):
         self._abort_saved: set[str] = set()   # 已存過中止影像的手臂
         self._cams = {}
         self._depth_scale = {}
+        self._last_capture: dict[str, float] = {}
+        self._logged_frame: dict[str, int] = {}
+        self._idle_report: dict[str, float] = {}
+        self._preview: dict[str, tuple[float, np.ndarray]] = {}
         queries = {}
         for side in [s.strip() for s in cfg.arms.split(",") if s.strip()]:
             cam_name = f"wrist_{side}"
-            path = os.path.join(cfg.teach_dir, f"teach_{side}.json")
             if cam_name not in robot.cameras:
                 logger.warning("[IBVS] 沒有相機 %s，%s 手臂只用 ACT", cam_name, side)
-                continue
-            if not os.path.isfile(path):
-                logger.warning("[IBVS] 找不到 %s（先執行 bottle_teach.py --side %s），%s 手臂只用 ACT", path, side, side)
                 continue
             cam = robot.cameras[cam_name]
             self._enable_depth(cam)
             intr, scale = self._intrinsics(cam)
-            target = TaughtTarget.load(path)
-            override = getattr(cfg, f"query_{side}", "")
-            if override:
-                target.query = override
+            override = getattr(cfg, f"query_{side}", "").strip()
+            calibration = os.path.expanduser(getattr(cfg, f"handeye_{side}"))
+            target = GeometricTarget.from_camera(
+                intr, (cam.width, cam.height), override or "bottle", cfg.pregrasp_m,
+                cfg.detector != "owlv2", calibration,
+            )
+            logger.info("[IBVS] %s 免示教 XYZ，預抓距離 %.0f mm，手眼外參 %s",
+                        side, cfg.pregrasp_m * 1000, calibration or "名義安裝值")
             servo_cfg = ServoConfig(trigger_score=cfg.trigger_score, trigger_frames=cfg.trigger_frames,
                                     trigger_max_depth_m=cfg.trigger_max_depth_m, gain=cfg.gain,
                                     max_speed_m_s=cfg.max_speed_m_s, lift_m=cfg.lift_m,
-                                    extra_depth_m=(cfg.extra_depth_m if getattr(cfg, f"extra_depth_{side}_m") is None
-                                                   else getattr(cfg, f"extra_depth_{side}_m")),
+                                    speed_scale=cfg.ibvs_speed_scale,
                                     trigger_max_px_from_target=cfg.trigger_max_px,
-                                    track_gate_m=cfg.track_gate_m,
-                                    retreat_up_deg=cfg.retreat_up_deg, center_u=cfg.center_u,
-                                    retreat_min_depth_m=cfg.retreat_min_depth_m,
-                                    orient_axes=cfg.orient_axes, axis_source=cfg.axis_source,
-                                    orient_tol_deg=cfg.orient_tol_deg,
-                                    max_rot_speed_deg_s=cfg.max_rot_speed_deg_s)
+                                    track_gate_m=cfg.track_gate_m)
             self._servos[side] = ArmGraspServo(side, ArmModel(side), target, intr, (cam.width, cam.height),
                                                servo_cfg, observe_only=cfg.observe_only)
-            logger.info("[IBVS] %s 比示教位置再往前 %.1f cm 才閉合", side, servo_cfg.extra_depth_m * 100)
             self._cams[side] = (cam_name, cam)
             self._depth_scale[side] = scale
             # 觸發用指定的瓶子；追蹤時也接受一般的 bottle（近距離看不到標籤時，指定查詢常常認不出來）
             queries[cam_name] = [target.query] if target.query.strip() == "bottle" else [target.query, "bottle"]
             logger.info("[IBVS] %s 手臂啟用：查詢「%s」，s*=(%.0f, %.0f) px、%.1f cm", side, target.query,
                         target.u, target.v, target.depth_m * 100)
-        model_name = {
-            "owlv2": cfg.detector_model,
-            "yoloe": cfg.yoloe_model,
-            "sam3.1": cfg.sam31_model,
-        }.get(cfg.detector)
-        if queries:
-            logger.info("[IBVS] 偵測器：%s（%s）", cfg.detector, model_name)
-        self._detector = AsyncDetector(queries, cfg.detector_threshold, model_name, cfg.detector_hz,
-                                       backend=cfg.detector) if queries else None
+        self._start_detectors(queries)
         self._overrides: dict[str, float] = {}
         self._last_sent: dict[str, float] = {}       # 最後一次送出的命令（停住的手臂保持這個姿態）
         self._frozen: dict[str, dict[str, float]] = {}   # freeze_other_arm：停住的手臂 -> 保持的命令
@@ -157,14 +139,26 @@ class IbvsAssistStrategy(BaseStrategy):
         wrapper.send_action = send_with_overrides
         self._orig_send = orig_send
 
+    def _start_detectors(self, wrist_queries: dict[str, list[str]]) -> None:
+        cfg = self.config
+        models = {"owlv2": cfg.detector_model, "yoloe": cfg.yoloe_model, "sam3.1": cfg.sam31_model}
+        self._detector: AsyncDetector | None = None
+        if wrist_queries:
+            model = models.get(cfg.detector)
+            logger.info("[IBVS] %s 偵測器：%s（%s）", ", ".join(wrist_queries), cfg.detector, model)
+            self._detector = AsyncDetector(
+                wrist_queries, cfg.detector_threshold, model, cfg.detector_hz, backend=cfg.detector,
+            )
+
     @staticmethod
     def _enable_depth(cam) -> None:
-        """腕部 D405 重新以「彩色 + 深度」連線（只影響 IBVS 讀深度，ACT 的輸入特徵不變）。"""
-        if getattr(cam, "use_depth", False):
+        """啟用腕部 D405 深度，供夾取伺服使用。"""
+        if getattr(cam, "use_depth", False) and cam.config.align_depth_to_color:
             return
         cam.disconnect()
         cam.use_depth = True
         cam.config.use_depth = True
+        cam.config.align_depth_to_color = True
         cam.connect()
 
     @staticmethod
@@ -184,12 +178,14 @@ class IbvsAssistStrategy(BaseStrategy):
         robot = ctx.hardware.robot_wrapper
         interpolator = self._require_interpolator()
         timer = CycleTimer(cfg.fps, interpolator.multiplier, records_data=False, report=ctx.runtime.cadence_report)
-        dt = 1.0 / cfg.fps
+        dt = 1.0 / (cfg.fps * interpolator.multiplier)
 
         start = time.perf_counter()
         last_log = 0.0
         engine.resume()
         logger.info("[IBVS] ibvs_assist 控制迴圈開始（%s）", "觀察模式" if self.config.observe_only else "會接手")
+        logger.info("[IBVS] ACT %.1f Hz，控制 %.1f Hz，IBVS 速度倍率 %.2f",
+                    cfg.fps, cfg.fps * interpolator.multiplier, self.config.ibvs_speed_scale)
         try:
             while not ctx.runtime.shutdown_event.is_set():
                 timer.tick(new_cycle=interpolator.needs_new_action())
@@ -231,27 +227,47 @@ class IbvsAssistStrategy(BaseStrategy):
         self._tick = getattr(self, "_tick", 0) + 1
         any_active = any(s.active for s in self._servos.values())
         for side, servo in self._servos.items():
+            if servo.phase.value in ("done", "aborted"):
+                continue
             cam_name, cam = self._cams[side]
             rgb = obs.get(cam_name)
             # 偵測排程：已完成 / 中止的手臂不再偵測；有手臂接手時，閒置手臂降頻，讓接手的手臂偵測更快
-            if servo.phase.value in ("done", "aborted"):
-                want = False
-            elif any_active and not servo.active:
+            if any_active and not servo.active:
                 want = self._tick % max(self.config.idle_detect_every, 1) == 0
             else:
                 want = True
+            capture = "缺少腕部影像" if rgb is None else "等待新影格"
             if rgb is not None and want:
                 try:
-                    depth = cam.read_latest_depth().squeeze(-1).astype(np.float32) * self._depth_scale[side]
-                except Exception:  # noqa: BLE001
-                    depth = None
-                self._detector.submit(cam_name, rgb, depth)
+                    color, depth, stamp = cam.read_latest_rgbd(max_age_ms=300)
+                except (RuntimeError, TimeoutError) as exc:
+                    capture = f"RGB-D 讀取失敗 {exc}"
+                else:
+                    if stamp > self._last_capture.get(side, -1.0):
+                        capture = "已送出 RGB-D"
+                        self._last_capture[side] = stamp
+                        depth_m = depth.squeeze(-1).astype(np.float32) * self._depth_scale[side]
+                        self._detector.submit(cam_name, color, depth_m, captured_at=stamp)
             if elapsed < self.config.min_policy_time_s:
                 continue
             was_active = servo.active
             joints = np.array([float(obs[f"{side}_joint_{i}.pos"]) for i in range(1, 8)])
-            det = self._detector.latest(cam_name)
+            result = self._detector.latest(cam_name)
+            age = time.perf_counter() - result.t if result is not None else 0.0
+            det = result if result is not None and age <= servo.cfg.hold_if_stale_s else None
             cmd = servo.update(joints, float(obs[f"{side}_gripper.pos"]), det, dt)
+            if not was_active:
+                if result is not None and self._logged_frame.get(side) != result.frame_id:
+                    self._logged_frame[side] = result.frame_id
+                    score = max((b.score for b in result.boxes), default=0.0)
+                    if result.rgb is not None and (side not in self._preview or score > self._preview[side][0]):
+                        self._preview[side] = (score, result.rgb.copy())
+                    logger.info("[IBVS] %s frame=%d age=%.0fms boxes=%d score=%.2f %s", side, result.frame_id,
+                                age * 1000, len(result.boxes), score, servo.trigger_status if det else "影格過期")
+                    self._idle_report[side] = elapsed
+                elif elapsed - self._idle_report.get(side, -1.0) >= 1.0:
+                    logger.info("[IBVS] %s 尚無新偵測結果，%s", side, capture)
+                    self._idle_report[side] = elapsed
             if cmd:
                 overrides.update(cmd)
             if not was_active and servo.active:
@@ -289,7 +305,8 @@ class IbvsAssistStrategy(BaseStrategy):
                         hold = {k: float(v) for k, v in obs.items() if k.startswith(f"{side}_") and k.endswith(".pos")}
                     self._frozen[side] = hold
                     logger.info("[IBVS] %s 停住（%s 正在 IBVS 夾取），保持目前姿態", side, "、".join(sorted(active)))
-                overrides.update(self._frozen[side])
+                for key, value in self._frozen[side].items():
+                    overrides.setdefault(key, value)
             return False
         if not self._frozen:
             return False
@@ -327,6 +344,8 @@ class IbvsAssistStrategy(BaseStrategy):
 
     def _save_snapshot(self, side: str, rgb, det, tag: str) -> None:
         """接手、中止、完成時存下腕部影像，只畫夾爪在追蹤的那一個框（鎖定的瓶子）。"""
+        if tag == "takeover" and det is not None and det.rgb is not None:
+            rgb = det.rgb
         if rgb is None:
             return
         try:
@@ -342,10 +361,11 @@ class IbvsAssistStrategy(BaseStrategy):
                 cv2.rectangle(img, (int(b.x0), int(b.y0)), (int(b.x1), int(b.y1)), (0, 255, 0), 2)
                 cv2.putText(img, f"{b.score:.2f}", (int(b.x0) + 2, int(b.y0) + 14), cv2.FONT_HERSHEY_SIMPLEX,
                             0.45, (0, 255, 0), 1)
+                if tag == "takeover":
+                    self._draw_red_point(img, *servo.feature(b), "BOTTLE")
             else:
                 cv2.putText(img, "locked bottle not detected in this frame", (6, 16), cv2.FONT_HERSHEY_SIMPLEX,
                             0.45, (0, 0, 255), 1)
-            cv2.drawMarker(img, (int(servo.u_star), int(servo.v_star)), (0, 0, 255), cv2.MARKER_CROSS, 16, 2)
             cv2.putText(img, f"{side} {tag} {servo.reason}", (6, img.shape[0] - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
                         (0, 0, 255), 1)
             path = os.path.join(self._run_dir(), f"{side}_{tag}.png")
@@ -354,13 +374,30 @@ class IbvsAssistStrategy(BaseStrategy):
         except Exception:  # noqa: BLE001
             logger.exception("[IBVS] 存影像失敗")
 
+    @staticmethod
+    def _draw_red_point(img: np.ndarray, u: float, v: float, label: str) -> None:
+        import cv2
+
+        h, w = img.shape[:2]
+        x, y = round(u), round(v)
+        if not (0 <= x < w and 0 <= y < h):
+            return
+        radius = 4
+        cv2.circle(img, (x, y), radius + 2, (255, 255, 255), -1, cv2.LINE_AA)
+        cv2.circle(img, (x, y), radius, (0, 0, 255), -1, cv2.LINE_AA)
+        width = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.38, 1)[0][0]
+        text_y = max(12, y - 9)
+        origin = (max(0, min(x + 8, w - width - 2)), text_y)
+        cv2.putText(img, label, origin, cv2.FONT_HERSHEY_SIMPLEX, 0.38, (0, 0, 0), 3, cv2.LINE_AA)
+        cv2.putText(img, label, origin, cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 255, 255), 1, cv2.LINE_AA)
+
     def _save_trace(self, side: str, servo) -> None:
         if not servo.trace:
             return
         import csv
 
         keys = []
-        for r in servo.trace:                        # 依出現順序收集欄位（後退與伺服的欄位不同）
+        for r in servo.trace:                        # 依出現順序收集欄位（偵測失敗時部分欄位會缺少）
             keys += [k for k in r if k not in keys]
         path = os.path.join(self._run_dir(), f"{side}_trace.csv")
         with open(path, "w", newline="", encoding="utf-8") as f:
@@ -370,9 +407,19 @@ class IbvsAssistStrategy(BaseStrategy):
         logger.info("[IBVS] 接手紀錄已存：%s（%d 筆偵測）", path, len(servo.trace))
 
     def teardown(self, ctx: RolloutContext) -> None:
+        if hasattr(self, "_orig_send"):
+            ctx.hardware.robot_wrapper.send_action = self._orig_send
         if getattr(self, "_detector", None) is not None:
             self._detector.stop()
         for side, servo in getattr(self, "_servos", {}).items():
+            if servo.phase.value == "idle" and side in self._preview:
+                try:
+                    import cv2
+
+                    path = os.path.join(self._run_dir(), f"{side}_idle.png")
+                    cv2.imwrite(path, cv2.cvtColor(self._preview[side][1], cv2.COLOR_RGB2BGR))
+                except Exception:
+                    logger.exception("[IBVS] 無法儲存 %s 待機影像", side)
             if servo.active:                       # 被中斷時也把接手紀錄存下來
                 self._save_trace(side, servo)
         try:

@@ -679,22 +679,29 @@ class RealSenseCamera(Camera):
         if stop_event is None:
             raise RuntimeError(f"{self}: stop_event is not initialized before starting read loop.")
 
+        align = rs.align(rs.stream.color) if self.config.align_depth_to_color else None
         failure_count = 0
         while not stop_event.is_set():
             try:
                 frame = self._read_from_hardware()
+                if align is not None and frame.get_depth_frame():
+                    frame = align.process(frame).as_frameset()
 
                 if self.use_rgb:
                     color_frame_raw = frame.get_color_frame()
                     color_frame = np.asanyarray(color_frame_raw.get_data())
                     processed_color_frame = self._postprocess_image(color_frame)
 
+                processed_depth_frame = None
                 if self.use_depth:
                     depth_frame_raw = frame.get_depth_frame()
-                    depth_frame = np.asanyarray(depth_frame_raw.get_data())
-                    processed_depth_frame = self._postprocess_image(depth_frame, depth_frame=True)
-                    if processed_depth_frame.ndim == 2:  # (H, W) -> (H, W, 1)
-                        processed_depth_frame = processed_depth_frame[..., np.newaxis]
+                    if depth_frame_raw:
+                        depth_frame = np.asanyarray(depth_frame_raw.get_data())
+                        processed_depth_frame = self._postprocess_image(depth_frame, depth_frame=True)
+                        if processed_depth_frame.ndim == 2:  # (H, W) -> (H, W, 1)
+                            processed_depth_frame = processed_depth_frame[..., np.newaxis]
+                    elif not self.use_rgb:
+                        raise RuntimeError(f"{self} has not captured depth.")
 
                 capture_time = time.perf_counter()
 
@@ -787,6 +794,21 @@ class RealSenseCamera(Camera):
             raise RuntimeError(f"Internal error: Event set but no frame available for {self}.")
 
         return frame
+
+    @check_if_not_connected
+    def read_latest_rgbd(
+        self, max_age_ms: int = 500, *, require_depth: bool = True
+    ) -> tuple[NDArray[Any], NDArray[Any] | None, float]:
+        """Return timestamped color and paired depth, optionally allowing RGB-only frames."""
+        if self.thread is None or not self.thread.is_alive():
+            raise RuntimeError(f"{self} read thread is not running.")
+        with self.frame_lock:
+            color, depth, timestamp = self.latest_color_frame, self.latest_depth_frame, self.latest_timestamp
+        if color is None or timestamp is None or (require_depth and depth is None):
+            raise RuntimeError(f"{self} has not captured RGB-D yet.")
+        if time.perf_counter() - timestamp > max_age_ms / 1000:
+            raise TimeoutError(f"{self} latest RGB-D frame is too old.")
+        return color, depth, timestamp
 
     @check_if_not_connected
     def async_read(self, timeout_ms: float = 200) -> NDArray[Any]:

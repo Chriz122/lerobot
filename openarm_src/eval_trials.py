@@ -24,8 +24,7 @@ ACT 與 ACT+IBVS 夾取交錯比較（同一個模型用兩個名稱；--ibvs �
       --ckpts act=$HOME/models/.../pretrained_model act_ibvs=$HOME/models/.../pretrained_model \
       --ibvs act_ibvs --trials 10 --blind --log eval_ibvs.csv \
       -- --robot.type=bi_openarm_follower ...
-  （IBVS 需先為每支手臂執行 python -m openarm_src.grasp.bottle_teach --side left/right；
-    第一次可加 --ibvs-arg=--strategy.observe_only=true 只看何時會接手、不實際接手）
+  （瓶子夾取免示教，可加 --ibvs-arg=--strategy.observe_only=true 只觀察接手時機）
 
 只看統計結果：
   python eval_trials.py --summary --log eval_bottle_tray.csv

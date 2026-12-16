@@ -44,6 +44,7 @@ class RealSenseCameraConfig(CameraConfig):
         color_mode: Color mode for image output (RGB or BGR). Defaults to RGB.
         use_rgb: Whether to enable the color stream. Defaults to True.
         use_depth: Whether to enable depth stream. Defaults to False.
+        align_depth_to_color: Resample depth to color pixels when both streams are enabled.
         rotation: Image rotation setting (0°, 90°, 180°, or 270°). Defaults to no rotation.
         warmup_s: Time reading frames before returning from connect (in seconds)
         exposure: Manual exposure value for the color sensor. When set, auto-exposure is
@@ -75,6 +76,7 @@ class RealSenseCameraConfig(CameraConfig):
     exposure: int | None = None
     gain: int | None = None
     white_balance: int | None = None
+    align_depth_to_color: bool = False
 
     def __post_init__(self) -> None:
         self.color_mode = ColorMode(self.color_mode)
@@ -82,6 +84,8 @@ class RealSenseCameraConfig(CameraConfig):
 
         if not self.use_rgb and not self.use_depth:
             raise ValueError("At least one of `use_rgb` or `use_depth` must be enabled.")
+        if self.align_depth_to_color and not (self.use_rgb and self.use_depth):
+            raise ValueError("align_depth_to_color requires both RGB and depth streams.")
 
         manual_color_options = {
             "exposure": self.exposure,

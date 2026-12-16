@@ -3,7 +3,7 @@
 
 角度慣例：
 - 內部一律用 URDF 關節角 (rad)；LeRobot 觀測／命令是 deg，兩者差 JOINT_SIGN。
-- HandEye.r 把相機座標的向量轉到 TCP 座標（相機座標：x 右、y 下、z 光軸向前）。
+- r_tcp_cam 把相機座標的向量轉到 TCP 座標（相機座標：x 右、y 下、z 光軸向前）。
 """
 from __future__ import annotations
 
@@ -47,13 +47,6 @@ def matrix_to_rpy(r: np.ndarray) -> np.ndarray:
 
 def rotation_angle_deg(r: np.ndarray) -> float:
     return float(np.degrees(np.arccos(np.clip((np.trace(r) - 1.0) / 2.0, -1.0, 1.0))))
-
-
-def kabsch(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """找旋轉 Q 使 Q @ a_i ≈ b_i（a, b 為 N x 3）。"""
-    u, _, vt = np.linalg.svd(a.T @ b)
-    d = np.sign(np.linalg.det(vt.T @ u.T))
-    return vt.T @ np.diag([1.0, 1.0, d]) @ u.T
 
 
 def dls_solve(jac: np.ndarray, twist: np.ndarray, damping: float) -> np.ndarray:
@@ -102,11 +95,6 @@ class ArmModel:
         self.pin.framesForwardKinematics(self.model, self.data, self._full_q(q))
         m = self.data.oMf[self.fid]
         return np.array(m.rotation), np.array(m.translation)
-
-    def shoulder_position(self) -> np.ndarray:
-        """joint1 原點在基座座標的位置（與關節角無關），yaw 目標的參考點。"""
-        self.pin.framesForwardKinematics(self.model, self.data, self._full_q(np.zeros(len(self.q_idx))))
-        return np.array(self.data.oMi[self.jids[0]].translation)
 
     def jacobian_local(self, q: np.ndarray) -> np.ndarray:
         jac = self.pin.computeFrameJacobian(self.model, self.data, self._full_q(q), self.fid,

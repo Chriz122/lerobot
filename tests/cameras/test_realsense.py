@@ -668,3 +668,44 @@ def test_read_loop_does_not_publish_after_stop_requested():
     assert camera.latest_color_frame is None
     assert camera.latest_timestamp is None
     assert not camera.new_frame_event.is_set()
+
+
+@pytest.mark.parametrize("with_depth", [True, False])
+def test_read_latest_rgbd_uses_the_aligned_frameset(with_depth):
+    config = RealSenseCameraConfig(
+        serial_number_or_name="042", width=4, height=3, fps=30, use_depth=True, align_depth_to_color=True
+    )
+    camera = RealSenseCamera(config)
+    camera.stop_event = Event()
+    camera.rs_pipeline = MagicMock()
+    camera.rs_profile = MagicMock()
+    camera.thread = MagicMock()
+    raw = MagicMock()
+    rgb = np.full((3, 4, 3), 8, dtype=np.uint8)
+    depth = np.full((3, 4), 230, dtype=np.uint16)
+    with (
+        patch.object(rs, "align") as make_align,
+        patch.object(camera, "_read_from_hardware", side_effect=[raw, DeviceNotConnectedError()]),
+    ):
+        aligned = make_align.return_value.process.return_value.as_frameset.return_value
+        aligned.get_color_frame.return_value.get_data.return_value = rgb
+        aligned.get_depth_frame.return_value.get_data.return_value = depth
+        if not with_depth:
+            raw.get_color_frame.return_value.get_data.return_value = rgb
+            raw.get_depth_frame.return_value = None
+        camera._read_loop()
+    make_align.assert_called_once_with(rs.stream.color)
+    if with_depth:
+        make_align.return_value.process.assert_called_once_with(raw)
+    else:
+        make_align.return_value.process.assert_not_called()
+        with pytest.raises(RuntimeError, match="has not captured RGB-D"):
+            camera.read_latest_rgbd()
+    latest_rgb, latest_depth, stamp = camera.read_latest_rgbd(require_depth=False)
+    camera.thread.is_alive.return_value = False
+    np.testing.assert_array_equal(latest_rgb, rgb)
+    if with_depth:
+        np.testing.assert_array_equal(latest_depth[..., 0], depth)
+    else:
+        assert latest_depth is None
+    assert stamp == camera.latest_timestamp
