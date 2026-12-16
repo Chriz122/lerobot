@@ -39,10 +39,10 @@ logger = logging.getLogger("openarm_gc.leader_controller")
 
 
 class LeaderGC:
-    def __init__(self, leader, side: str | None):
+    def __init__(self, leader, side: str | None, urdf_path: str | None = None):
         self.leader = leader
         self.bus = leader.bus
-        self.gm = GravityModel(DEFAULT_URDF_PATH, side)
+        self.gm = GravityModel(urdf_path or DEFAULT_URDF_PATH, side)
         self.scale = config_mod.DEFAULT_GC_SCALE  # 讀執行時的值（--gc=false 會改成 0）
         self.kd_scale = DEFAULT_KD_SCALE
         self.fric_scale = DEFAULT_FRICTION_SCALE
@@ -59,6 +59,7 @@ class LeaderGC:
         self.target: dict[str, float] | None = None  # None = 純重力補償
         self.feedback_source = None
         self.latest: dict[str, dict] = {}
+        self.last_state_at: dict[str, float] = {}
         self.last_tau = np.zeros(7)
         self.last_feedback_tau = 0.0
         self.feedback_samples = 0
@@ -157,6 +158,20 @@ class LeaderGC:
         with self.lock:
             return {m: s["position"] for m, s in self.latest.items()}
 
+    def fresh_positions(self, max_age_s: float) -> dict[str, float]:
+        """Read the gravity loop's positions without opening a second CAN transaction."""
+        if self.error is not None:
+            raise ConnectionError(f"Leader gravity compensation stopped: {self.error}") from self.error
+        with self.lock:
+            now = time.perf_counter()
+            stale = [
+                motor for motor in self.bus.motors
+                if now - self.last_state_at.get(motor, -float("inf")) > max_age_s
+            ]
+            if stale:
+                raise ConnectionError(f"No fresh leader feedback: {', '.join(stale)}")
+            return {motor: self.latest[motor]["position"] for motor in self.bus.motors}
+
     def states(self) -> dict[str, dict]:
         with self.lock:
             return {m: dict(s) for m, s in self.latest.items()}
@@ -230,12 +245,17 @@ class LeaderGC:
                             float(np.clip(feedback_tau, -TAU_LIMIT[-1], TAU_LIMIT[-1])),
                         )
 
+                previous = cache.copy()
                 t_bus = time.perf_counter()
                 self.bus._mit_control_batch(cmds)  # 回傳封包會更新 _last_known_states
-                dt_bus = time.perf_counter() - t_bus
+                received_at = time.perf_counter()
+                dt_bus = received_at - t_bus
 
                 with self.lock:
-                    self.latest = {m: dict(s) for m, s in self.bus._last_known_states.items()}
+                    self.latest = {m: dict(s) for m, s in cache.items()}
+                    for motor, state in cache.items():
+                        if state is not previous[motor]:
+                            self.last_state_at[motor] = received_at
 
                 next_t += period
                 sleep = next_t - time.perf_counter()

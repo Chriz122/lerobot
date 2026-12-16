@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import logging
+import math
 import time
 from functools import cached_property
 from typing import Any
@@ -268,6 +269,8 @@ class OpenArmFollower(Robot):
         action: RobotAction,
         custom_kp: dict[str, float] | None = None,
         custom_kd: dict[str, float] | None = None,
+        *,
+        feedforward_nm: dict[str, float] | None = None,
     ) -> RobotAction:
         """
         Send action command to robot.
@@ -278,12 +281,16 @@ class OpenArmFollower(Robot):
             action: Dictionary with motor positions (e.g., "joint_1.pos", "joint_2.pos")
             custom_kp: Optional custom kp gains per motor (e.g., {"joint_1": 120.0, "joint_2": 150.0})
             custom_kd: Optional custom kd gains per motor (e.g., {"joint_1": 1.5, "joint_2": 2.0})
+            feedforward_nm: Optional feedforward torque in N m by motor name.
 
         Returns:
             The action actually sent (potentially clipped)
         """
 
         goal_pos = {key.removesuffix(".pos"): val for key, val in action.items() if key.endswith(".pos")}
+        feedforward = feedforward_nm or {}
+        if any(motor not in goal_pos or not math.isfinite(torque) for motor, torque in feedforward.items()):
+            raise ValueError("Feedforward torque must be finite and refer to a commanded motor.")
 
         # Apply joint limit clipping to arm
         for motor_name, position in goal_pos.items():
@@ -335,7 +342,7 @@ class OpenArmFollower(Robot):
                     if isinstance(self.config.position_kd, list)
                     else self.config.position_kd
                 )
-            commands[motor_name] = (kp, kd, position_degrees, 0.0, 0.0)
+            commands[motor_name] = (kp, kd, position_degrees, 0.0, feedforward.get(motor_name, 0.0))
 
         self.bus._mit_control_batch(commands)
 

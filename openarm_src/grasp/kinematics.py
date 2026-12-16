@@ -101,15 +101,22 @@ class ArmModel:
                                             self.pin.ReferenceFrame.LOCAL)
         return np.array(jac)[:, self.v_idx]
 
-    def tcp_twist_to_dq(self, q: np.ndarray, twist: np.ndarray, damping: float = 0.02) -> np.ndarray:
-        """TCP 座標 6 維位移 [m, m, m, rad, rad, rad] -> 關節增量 (rad)，會避開軟限位。
+    def tcp_twist_to_dq(
+        self,
+        q: np.ndarray,
+        twist: np.ndarray,
+        damping: float = 0.02,
+        *,
+        locked_joints: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Resolve a local TCP displacement [m, m, m, rad, rad, rad] into joint increments (rad).
 
         直接把超限的關節截掉會讓其他關節的解不再對應原本的位移（例如 TCP 莫名旋轉），
-        所以把「會越過限位」的關節從雅可比移除後重解。
+        所以把「會越過限位」的關節從雅可比移除後重解。locked_joints 為布林遮罩，指定本次維持角度的關節。
         """
         jac = self.jacobian_local(q)
         deg = self.q_to_deg(q)
-        free = np.ones(jac.shape[1], dtype=bool)
+        free = np.ones(jac.shape[1], dtype=bool) if locked_joints is None else ~locked_joints
         dq = np.zeros(jac.shape[1])
         for _ in range(jac.shape[1]):
             dq = dls_solve(jac * free, twist, damping) * free

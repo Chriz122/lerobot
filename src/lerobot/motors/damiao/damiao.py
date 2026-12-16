@@ -198,6 +198,13 @@ class DamiaoMotorsBus(MotorsBusBase):
             logger.debug(f"{self.__class__.__name__} connected via {self.can_interface}.")
         except Exception as e:
             self._is_connected = False
+            if self.canbus is not None:
+                try:
+                    self.canbus.shutdown()
+                except Exception as close_error:
+                    logger.warning("Failed to close CAN bus %s after connect error: %s", self.port, close_error)
+                finally:
+                    self.canbus = None
             raise ConnectionError(f"Failed to connect to CAN bus: {e}") from e
 
     def _handshake(self, max_attempts: int = 3) -> None:
@@ -674,16 +681,24 @@ class DamiaoMotorsBus(MotorsBusBase):
         motors: str | list[str] | None = None,
         *,
         num_retry: int = 0,
+        require_fresh: bool = False,
     ) -> dict[str, MotorState]:
         """
         Read ALL motor states (position, velocity, torque) from multiple motors in ONE refresh cycle.
+
+        Set require_fresh to raise ConnectionError when a motor fails to return a decoded state.
 
         Returns:
             Dictionary mapping motor names to state dicts with keys: 'position', 'velocity', 'torque'
             Example: {'joint_1': {'position': 45.2, 'velocity': 1.3, 'torque': 0.5}, ...}
         """
         target_motors = self._get_motors_list(motors)
+        previous = {motor: self._last_known_states[motor] for motor in target_motors} if require_fresh else {}
         self._batch_refresh(target_motors)
+
+        stale = [motor for motor in previous if self._last_known_states[motor] is previous[motor]]
+        if stale:
+            raise ConnectionError(f"No fresh motor feedback from: {', '.join(stale)}")
 
         result = {}
         for motor in target_motors:

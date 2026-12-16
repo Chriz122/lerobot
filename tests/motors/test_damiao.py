@@ -1,5 +1,7 @@
 """Minimal test script for Damiao motor with ID 3."""
 
+from unittest.mock import Mock
+
 import pytest
 
 from lerobot.utils.import_utils import _can_available
@@ -122,3 +124,34 @@ def test_handshake_raises_when_motor_never_answers():
     with pytest.raises(ConnectionError, match=r"after 3 attempts.*\['joint_2'\]"):
         bus._handshake()
     assert fake.sent == [1, 2, 3, 2, 2]
+
+
+def test_connect_closes_can_socket_when_handshake_fails(monkeypatch):
+    import can
+
+    bus = _make_bus()
+    socket = Mock()
+    monkeypatch.setattr(can.interface, "Bus", lambda **_: socket)
+    monkeypatch.setattr(bus, "_handshake", Mock(side_effect=ConnectionError("no motor replies")))
+
+    with pytest.raises(ConnectionError, match="no motor replies"):
+        bus.connect()
+
+    socket.shutdown.assert_called_once_with()
+    assert bus.canbus is None
+    assert not bus.is_connected
+
+
+def test_sync_read_all_states_require_fresh(monkeypatch):
+    bus = _make_bus(2)
+    bus.canbus = _FakeCanBus(recv_ids={1: 0x11, 2: 0x12}, drop={})
+    bus._is_connected = True
+
+    def update_first_motor(_motors):
+        bus._last_known_states["joint_1"] = bus._last_known_states["joint_1"].copy()
+
+    monkeypatch.setattr(bus, "_batch_refresh", update_first_motor)
+    assert set(bus.sync_read_all_states()) == {"joint_1", "joint_2"}
+    assert set(bus.sync_read_all_states("joint_1", require_fresh=True)) == {"joint_1"}
+    with pytest.raises(ConnectionError, match="joint_2"):
+        bus.sync_read_all_states(require_fresh=True)
