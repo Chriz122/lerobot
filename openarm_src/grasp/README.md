@@ -90,10 +90,15 @@ OPENARM_HOME="$PWD/openarm_src/reset.json" python -m openarm_src.rollout_home \
 | 檔案 | 內容 |
 |---|---|
 | `ibvs.log` | 接手前逐幀紀錄影格年齡（age）、框數、最高分數、未接手原因或連續符合次數。超過 300 ms 的影格不參與控制。 |
+| `ego_raw.mp4` / `ego_yoloe_tracking.mp4` | 整段 ego 相機影片；ego 沒有執行 YOLOE，標註版只顯示相機名稱與狀態。 |
+| `wrist_left_raw.mp4` / `wrist_left_yoloe_tracking.mp4` | 左腕 raw 影片，以及含 YOLOE 遮罩／框、目標位置與有效追蹤點的影片。 |
+| `wrist_right_raw.mp4` / `wrist_right_yoloe_tracking.mp4` | 右腕 raw 影片，以及含 YOLOE 遮罩／框、目標位置與有效追蹤點的影片。 |
 | `<side>_idle.png` | 結束時仍在等待接手且收到偵測影像，儲存最高分的原始腕部畫面。若全程無框，保留第一張。 |
 | `<side>_takeover.png` | 接手當下的腕部影像，標出鎖定的瓶子及追蹤點 |
 | `<side>_done.png` / `<side>_aborted.png` | 結束當下的影像 |
 | `<side>_trace.csv` | 接手期間每次偵測的框、分數、深度、誤差、TCP 高度；`locked` = 這幀有對上鎖定的瓶子，`lock_d_mm` = 最近的框離鎖定位置多遠，`lock_x/y/z` = 鎖定位置 |
+
+影片在 rollout 控制迴圈中以非阻塞方式錄製，使用 ffmpeg 的 H.264 (`libx264`) MP4 編碼，取樣速率為 `--fps`；請先確認系統可執行 `ffmpeg`，且其 build 含 `libx264`。現有 PNG 階段快照與 CSV 紀錄仍會照常保存。若錄影佇列滿載，log 會列出略過的同步影格數。舊 run 若沒有逐幀相機影像，無法事後重建完整影片。
 
 ## 可調參數（`--strategy.<name>`）
 

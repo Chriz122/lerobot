@@ -27,6 +27,8 @@ from lerobot.rollout.strategies.core import send_next_action
 from lerobot.utils.cycle_timer import CycleTimer
 
 from .detector import DEFAULT_MODEL, DEFAULT_SAM31_MODEL, DEFAULT_YOLOE_MODEL, AsyncDetector
+from .video_recording import RolloutVideoRecorder
+
 logger = logging.getLogger(__name__)
 
 GRASP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -182,11 +184,13 @@ class IbvsAssistStrategy(BaseStrategy):
 
         start = time.perf_counter()
         last_log = 0.0
-        engine.resume()
-        logger.info("[IBVS] ibvs_assist 控制迴圈開始（%s）", "觀察模式" if self.config.observe_only else "會接手")
-        logger.info("[IBVS] ACT %.1f Hz，控制 %.1f Hz，IBVS 速度倍率 %.2f",
-                    cfg.fps, cfg.fps * interpolator.multiplier, self.config.ibvs_speed_scale)
+        recorder = RolloutVideoRecorder(self._run_dir(), cfg.fps)
+        self._video_detections = {}
         try:
+            engine.resume()
+            logger.info("[IBVS] ibvs_assist 控制迴圈開始（%s）", "觀察模式" if self.config.observe_only else "會接手")
+            logger.info("[IBVS] ACT %.1f Hz，控制 %.1f Hz，IBVS 速度倍率 %.2f",
+                        cfg.fps, cfg.fps * interpolator.multiplier, self.config.ibvs_speed_scale)
             while not ctx.runtime.shutdown_event.is_set():
                 timer.tick(new_cycle=interpolator.needs_new_action())
                 now = time.perf_counter()
@@ -198,6 +202,8 @@ class IbvsAssistStrategy(BaseStrategy):
                     obs = robot.get_observation()
                 with timer.section("ibvs"):
                     self._overrides = self._update_servos(obs, now - start, dt, engine, interpolator)
+                annotated = self._annotate_video_frames(obs)
+                recorder.submit(now - start, self._camera_frames(obs), annotated)
                 with timer.section("process_obs"):
                     obs_processed = self._process_observation_and_notify(ctx.processors, obs)
                 if self._handle_warmup(cfg.use_torch_compile, timer):
@@ -216,12 +222,88 @@ class IbvsAssistStrategy(BaseStrategy):
                     logger.info("[IBVS] " + "  ".join(s.status() for s in self._servos.values()))
                 timer.wait()
         finally:
-            logger.info("[IBVS] 結束：" + "  ".join(s.status() for s in self._servos.values()))
-            timer.log_run_summary()
+            try:
+                recorder.close()
+            finally:
+                logger.info("[IBVS] 結束：" + "  ".join(s.status() for s in self._servos.values()))
+                timer.log_run_summary()
+
+    @staticmethod
+    def _camera_frames(obs: dict) -> dict[str, np.ndarray | None]:
+        return {
+            name: None if obs.get(name) is None else np.asarray(obs[name])
+            for name in ("ego", "wrist_left", "wrist_right")
+        }
+
+    def _annotate_video_frames(self, obs: dict) -> dict[str, np.ndarray | None]:
+        import cv2
+
+        frames = self._camera_frames(obs)
+        annotated: dict[str, np.ndarray | None] = {}
+        for camera, frame in frames.items():
+            if frame is None:
+                annotated[camera] = None
+                continue
+            image = np.array(frame, dtype=np.uint8, copy=True)
+            side = camera.removeprefix("wrist_") if camera != "ego" else None
+            servo = self._servos.get(side) if side is not None else None
+            detection = self._video_detections.get(side) if side is not None else None
+            if servo is not None:
+                target_x, target_y = round(servo.u_star), round(servo.v_star)
+                cv2.drawMarker(image, (target_x, target_y), (255, 255, 0), cv2.MARKER_CROSS, 14, 2)
+            if detection is not None and detection.rgb is not None:
+                for box in detection.boxes:
+                    if box.mask is not None and box.mask.shape == image.shape[:2]:
+                        image[box.mask] = (
+                            0.55 * image[box.mask] + 0.45 * np.array([0, 255, 0])
+                        ).astype(np.uint8)
+                    x0, y0 = round(box.x0), round(box.y0)
+                    x1, y1 = round(box.x1), round(box.y1)
+                    cv2.rectangle(image, (x0, y0), (x1, y1), (0, 255, 0), 2)
+                    cv2.putText(
+                        image,
+                        f"YOLOE {box.score:.2f}",
+                        (x0, max(14, y0 - 4)),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.4,
+                        (0, 255, 0),
+                        1,
+                        cv2.LINE_AA,
+                    )
+                if servo is not None and servo.tracked is not None:
+                    frame_id, box = servo.tracked
+                    if frame_id == detection.frame_id:
+                        u, v = servo.feature(box)
+                        cv2.circle(image, (round(u), round(v)), 6, (255, 0, 0), -1, cv2.LINE_AA)
+                        cv2.putText(
+                            image,
+                            "TRACK",
+                            (round(u) + 7, round(v) - 7),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.4,
+                            (255, 0, 0),
+                            1,
+                            cv2.LINE_AA,
+                        )
+            phase = servo.phase.value if servo is not None else "no detector"
+            cv2.putText(
+                image,
+                f"{camera} | {phase}",
+                (8, 20),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (255, 255, 255),
+                1,
+                cv2.LINE_AA,
+            )
+            annotated[camera] = image
+        return annotated
 
     def _update_servos(self, obs: dict, elapsed: float, dt: float, engine, interpolator) -> dict[str, float]:
         if self._detector is None:
             return {}
+        if not hasattr(self, "_video_detections"):
+            self._video_detections = {}
         overrides: dict[str, float] = {}
         handback = False
         self._tick = getattr(self, "_tick", 0) + 1
@@ -248,11 +330,12 @@ class IbvsAssistStrategy(BaseStrategy):
                         self._last_capture[side] = stamp
                         depth_m = depth.squeeze(-1).astype(np.float32) * self._depth_scale[side]
                         self._detector.submit(cam_name, color, depth_m, captured_at=stamp)
+            result = self._detector.latest(cam_name)
+            self._video_detections[side] = result
             if elapsed < self.config.min_policy_time_s:
                 continue
             was_active = servo.active
             joints = np.array([float(obs[f"{side}_joint_{i}.pos"]) for i in range(1, 8)])
-            result = self._detector.latest(cam_name)
             age = time.perf_counter() - result.t if result is not None else 0.0
             det = result if result is not None and age <= servo.cfg.hold_if_stale_s else None
             cmd = servo.update(joints, float(obs[f"{side}_gripper.pos"]), det, dt)
