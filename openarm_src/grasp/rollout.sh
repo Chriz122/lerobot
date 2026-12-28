@@ -1,11 +1,29 @@
 #!/usr/bin/env bash
-set -eu
+# 即使用 source 啟動，也只在子行程切換目錄、啟用環境和執行 rollout。
+if [ "${BASH_SOURCE:-$0}" != "$0" ]; then
+  bash "$BASH_SOURCE" "$@"
+  return $?
+fi
+if [ -z "${BASH_VERSION:-}" ]; then
+  exec bash "$0" "$@"
+fi
+
+set -e
 cd "$(dirname "$0")/../.."
-exec conda run --no-capture-output -n "${CONDA_ENV:-lerobot}" python -m openarm_src.rollout_home \
+conda_base="$(conda info --base)"
+source "$conda_base/etc/profile.d/conda.sh"
+conda activate "${CONDA_ENV:-lerobot}"
+set -u
+# 讓 Python 直接收到 Ctrl+C，等歸位與斷線完成後回到原終端。
+unset PYTHONINSPECT
+# Keep torque feedback and the delivered gripper angle in the same units.
+export OPENARM_GRIPPER_SCALE=1.0
+exec python -m openarm_src.rollout_home \
   --strategy.type=ibvs_assist --strategy.detector=yoloe \
+  --strategy.pinn_seed="${PINN_SEED:-124}" --strategy.pinn_shadow="${PINN_SHADOW:-false}" \
   --strategy.yoloe_model="$HOME/models/yoloe/yoloe-26s-seg.pt" \
-  --strategy.arms=left,right --strategy.observe_only="${OBSERVE_ONLY:-false}" \
-  --strategy.freeze_other_arm=false \
+  --strategy.arms=right --strategy.lock_left=true --strategy.observe_only="${OBSERVE_ONLY:-false}" \
+  --strategy.freeze_other_arm=false --strategy.tray_place=true --strategy.preopen=true --strategy.contact_grip=true \
   --policy.path="$HOME/models/act_openarm_v3/200000/pretrained_model" \
   --robot.type=bi_openarm_follower --robot.id=bi_follower \
   --robot.left_arm_config.port=can1 --robot.left_arm_config.side=left \
@@ -14,4 +32,4 @@ exec conda run --no-capture-output -n "${CONDA_ENV:-lerobot}" python -m openarm_
     "ego":{"type":"intelrealsense","serial_number_or_name":"239222300027","width":640,"height":480,"fps":30},
     "wrist_left":{"type":"intelrealsense","serial_number_or_name":"353322271140","width":424,"height":240,"fps":30},
     "wrist_right":{"type":"intelrealsense","serial_number_or_name":"353322271542","width":424,"height":240,"fps":30}
-  }' --task="Put the bottles on the tray." --fps=30 --duration=45 --device=cuda "$@"
+  }' --task="Put the bottles on the tray." --fps=30 --duration=90 --device=cuda "$@"

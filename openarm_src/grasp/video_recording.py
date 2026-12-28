@@ -10,11 +10,23 @@ import subprocess
 import threading
 from collections.abc import Mapping
 
+import cv2
 import numpy as np
 
 logger = logging.getLogger(__name__)
 
 CAMERAS = ("ego", "wrist_left", "wrist_right")
+
+
+def draw_ego_modes(image: np.ndarray, left: str, right: str) -> None:
+    """Label the actual controller of each arm on an RGB recording copy."""
+    for i, (arm, mode) in enumerate((("LEFT", left), ("RIGHT", right))):
+        x = i * (image.shape[1] // 2)
+        color = (75, 226, 198) if mode.partition(" / ")[0] == "ACT" else (255, 202, 85)
+        cv2.rectangle(image, (x, 0), (x + image.shape[1] // 2 - 1, 33), (16, 24, 36), -1)
+        cv2.rectangle(image, (x, 0), (x + 4, 33), color, -1)
+        cv2.putText(image, arm, (x + 12, 22), cv2.FONT_HERSHEY_SIMPLEX, .48, (220, 225, 235), 1, cv2.LINE_AA)
+        cv2.putText(image, mode, (x + 76, 23), cv2.FONT_HERSHEY_SIMPLEX, .55, color, 1, cv2.LINE_AA)
 
 
 class RolloutVideoRecorder:

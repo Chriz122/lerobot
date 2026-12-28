@@ -4,9 +4,10 @@ ibvs_assist：腕部 IBVS 夾取並交回 ACT 搬運與放置。
 以 lerobot-rollout 的第三方策略註冊（--strategy.type=ibvs_assist）。
 import 本模組即完成註冊；rollout_home.py 會自動 import。
 
+ACT 只控制手臂關節，夾爪沿用初始開度或最後一筆 IBVS 命令。
 每支手臂各自判斷接手條件：
 - 另一支手臂照常吃 ACT 的命令；接手的手臂命令被 IBVS 覆寫。
-- 每次 rollout 每支手臂只接手一次，夾取完成或中止後交回 ACT。
+- 每臂夾取一次，ACT 搬運後可再次由 IBVS 接手放置。
 - 交回時重置 ACT 的動作佇列，讓它從目前姿態重新規劃。
 
 以夾爪幾何和腕部 RGB-D 做免示教 XYZ 伺服。
@@ -16,7 +17,9 @@ from __future__ import annotations
 import logging
 import os
 import time
+from collections import deque
 from dataclasses import dataclass
+from itertools import pairwise
 
 import numpy as np
 
@@ -26,12 +29,16 @@ from lerobot.rollout.strategies.base import BaseStrategy
 from lerobot.rollout.strategies.core import send_next_action
 from lerobot.utils.cycle_timer import CycleTimer
 
-from .detector import DEFAULT_MODEL, DEFAULT_SAM31_MODEL, DEFAULT_YOLOE_MODEL, AsyncDetector
-from .video_recording import RolloutVideoRecorder
+from .detector import DEFAULT_MODEL, DEFAULT_SAM31_MODEL, DEFAULT_YOLOE_MODEL, AsyncDetector, Detection
+from .fusion import pad_midpoint
+from .kinematics import ARM_JOINTS
+from .placement import ContactGrip, GripHold, Placement, Tray, motor_load
+from .video_recording import RolloutVideoRecorder, draw_ego_modes
 
 logger = logging.getLogger(__name__)
 
 GRASP_DIR = os.path.dirname(os.path.abspath(__file__))
+TRACK_TRAIL_POINTS = 30
 
 
 @RolloutStrategyConfig.register_subclass("ibvs_assist")
@@ -40,9 +47,18 @@ class IbvsAssistStrategyConfig(RolloutStrategyConfig):
     """--strategy.type=ibvs_assist 的參數（皆為 --strategy.<name>）。"""
 
     arms: str = "left,right"
-    pregrasp_m: float = 0.10           # 夾爪中心到瓶軸的預抓距離
+    lock_left: bool = False
+    pregrasp_m: float = 0.10           # 接手用的瓶軸參考距離
     handeye_left: str = ""
     handeye_right: str = ""
+    pinn_seed: int = 0
+    pinn_shadow: bool = True
+    contact_grip: bool = False
+    fusion_right: bool = True
+    fusion_left: bool = False
+    tcp_finish: bool = True
+    tcp_precompute: bool = True
+    preopen: bool = False
     observe_only: bool = False          # 只偵測、印出何時會接手，不覆寫任何命令（第一次上機先用這個）
     detector: str = "yoloe"             # OWLv2、YOLOE-26-seg 或 SAM 3.1
     detector_model: str = DEFAULT_MODEL
@@ -58,7 +74,8 @@ class IbvsAssistStrategyConfig(RolloutStrategyConfig):
     gain: float = 1.5
     max_speed_m_s: float = 0.04
     ibvs_speed_scale: float = 1.0       # 夾取的移動與夾爪速度倍率
-    lift_m: float = 0.05                # 交回 ACT 前往上抬多少（夾到後、中止時都會抬）
+    tray_place: bool = False
+    lift_m: float = 0.05                # 夾取後交回 ACT 前的抬升距離
     trigger_max_px: float = 120.0       # 觸發時瓶子框中心離 s* 最多幾 px（畫面裡有別支手臂的瓶子時很重要）
     track_gate_m: float = 0.04          # 接手後只追鎖定的那支瓶子：框的瓶子點離鎖定位置（水平）最多幾 m
     query_left: str = ""                # 左臂要找的瓶子（預設 bottle），例如 "coca cola bottle"
@@ -85,7 +102,6 @@ class IbvsAssistStrategy(BaseStrategy):
         robot = ctx.hardware.robot_wrapper.inner
         self._robot = robot
         self._servos: dict[str, ArmGraspServo] = {}
-        self._abort_saved: set[str] = set()   # 已存過中止影像的手臂
         self._cams = {}
         self._depth_scale = {}
         self._last_capture: dict[str, float] = {}
@@ -93,7 +109,10 @@ class IbvsAssistStrategy(BaseStrategy):
         self._idle_report: dict[str, float] = {}
         self._preview: dict[str, tuple[float, np.ndarray]] = {}
         queries = {}
+        self._locked_left: dict[str, float] = {}
         for side in [s.strip() for s in cfg.arms.split(",") if s.strip()]:
+            if cfg.lock_left and side == "left":
+                continue
             cam_name = f"wrist_{side}"
             if cam_name not in robot.cameras:
                 logger.warning("[IBVS] 沒有相機 %s，%s 手臂只用 ACT", cam_name, side)
@@ -107,9 +126,14 @@ class IbvsAssistStrategy(BaseStrategy):
                 intr, (cam.width, cam.height), override or "bottle", cfg.pregrasp_m,
                 cfg.detector != "owlv2", calibration,
             )
-            logger.info("[IBVS] %s 免示教 XYZ，預抓距離 %.0f mm，手眼外參 %s",
+            logger.info("[IBVS] %s 連續 IBVS，接手參考距離 %.0f mm，手眼外參 %s",
                         side, cfg.pregrasp_m * 1000, calibration or "名義安裝值")
+            fusion = getattr(cfg, f"fusion_{side}")
+            logger.info("[IBVS] %s 四法融合 %s", side, "啟用，容差 2 mm" if fusion else "關閉")
             servo_cfg = ServoConfig(trigger_score=cfg.trigger_score, trigger_frames=cfg.trigger_frames,
+                                    pinn_seed=cfg.pinn_seed, pinn_shadow=cfg.pinn_shadow,
+                                    bottle_fusion=fusion, tol_m=0.002 if fusion else 0.003,
+                                    tcp_finish=cfg.tcp_finish, tcp_precompute=cfg.tcp_precompute,
                                     trigger_max_depth_m=cfg.trigger_max_depth_m, gain=cfg.gain,
                                     max_speed_m_s=cfg.max_speed_m_s, lift_m=cfg.lift_m,
                                     speed_scale=cfg.ibvs_speed_scale,
@@ -123,23 +147,97 @@ class IbvsAssistStrategy(BaseStrategy):
             queries[cam_name] = [target.query] if target.query.strip() == "bottle" else [target.query, "bottle"]
             logger.info("[IBVS] %s 手臂啟用：查詢「%s」，s*=(%.0f, %.0f) px、%.1f cm", side, target.query,
                         target.u, target.v, target.depth_m * 100)
+        self._grip_holds = {side: GripHold() for side in self._servos}
+        if cfg.contact_grip:
+            for side, servo in self._servos.items():
+                kp = getattr(robot, f"{side}_arm").config.position_kp
+                hold = ContactGrip(float(kp[7] if isinstance(kp, (list, tuple)) else kp))
+                servo.contact_grip = hold
+                self._grip_holds[side] = hold
+        self._placements: dict[str, Placement] = {}
+        self._tray: Tray | None = None
+        self._tray_candidate: Tray | None = None
+        self._tray_hits = 0
+        self._tray_stamp = -1.
+        if cfg.tray_place and not cfg.observe_only:
+            self._ego = robot.cameras["ego"]
+            self._enable_depth(self._ego)
+            self._ego_intr, self._ego_scale = self._intrinsics(self._ego)
         self._start_detectors(queries)
         self._overrides: dict[str, float] = {}
+        self._grip_targets: dict[str, float] = {}
+        self._preopening: set[str] = set()
         self._last_sent: dict[str, float] = {}       # 最後一次送出的命令（停住的手臂保持這個姿態）
         self._frozen: dict[str, dict[str, float]] = {}   # freeze_other_arm：停住的手臂 -> 保持的命令
 
         # 攔截送往機器人的命令：接手中的手臂改用 IBVS 命令
         wrapper = ctx.hardware.robot_wrapper
-        orig_send = wrapper.send_action
+        self._orig_send = wrapper.send_action
+        wrapper.send_action = self._send_controlled_action
 
-        def send_with_overrides(action):
-            if self._overrides:
-                action = {**action, **self._overrides}
-            self._last_sent.update({k: float(v) for k, v in action.items() if k.endswith(".pos")})
-            return orig_send(action)
+    def _lock_left_once(self, obs: dict[str, float]) -> None:
+        """Capture all eight axes once, before ACT can issue its first command."""
+        if self._locked_left:
+            return
+        keys = [f"left_{name}.pos" for name in (*ARM_JOINTS, "gripper")]
+        pose = {key: float(obs[key]) for key in keys}
+        if not np.isfinite(list(pose.values())).all():
+            raise ValueError("Invalid initial left arm pose")
+        self._locked_left = pose
+        logger.info("[IBVS] 固定左臂七軸與夾爪 %s", pose)
 
-        wrapper.send_action = send_with_overrides
-        self._orig_send = orig_send
+    def _send_controlled_action(self, action: dict[str, float]) -> dict[str, float]:
+        """Discard policy finger targets even during interpolation and handback."""
+        command = {key: value for key, value in action.items() if not key.endswith("_gripper.pos")}
+        command.update(self._overrides)
+        for place in getattr(self, "_placements", {}).values():
+            place.check_transport(command)
+            # Final authority through carry, alignment, lowering and controlled release.
+            command[f"{place.side}_gripper.pos"] = place.grip
+        command.update(getattr(self, "_locked_left", {}))
+        sent = self._orig_send(command)
+        self._last_sent.update({k: float(v) for k, v in sent.items() if k.endswith(".pos")})
+        for side, place in getattr(self, "_placements", {}).items():
+            key = f"{side}_gripper.pos"
+            if place.trace and key in sent:
+                place.trace[-1]["grip_sent_deg"] = float(sent[key])
+        return sent
+
+    def _read_grip(self, side: str) -> tuple[float, float]:
+        arm = getattr(self._robot, f"{side}_arm")
+        try:
+            state = arm.bus.sync_read_all_states("gripper", require_fresh=True)["gripper"]
+            return float(state["position"]), float(state["torque"])
+        except (OSError, KeyError, ValueError, RuntimeError):
+            return np.nan, np.nan
+
+    def _retain_gripper_targets(self, obs: dict, overrides: dict[str, float], dt: float) -> None:
+        """Latch each gripper independently, never using policy or loaded encoder drift."""
+        for side in ("left", "right"):
+            key = f"{side}_gripper.pos"
+            servo = self._servos.get(side)
+            hold = getattr(self, "_grip_holds", {}).get(side)
+            if hold is not None and side not in self._placements and servo.phase.value == "done":
+                overrides[key] = hold.command(*self._read_grip(side), dt)
+            if key in overrides:
+                self._preopening.discard(side)
+                self._grip_targets[key] = float(overrides[key])
+                continue
+            if key not in self._grip_targets and key in obs:
+                initial = float(obs[key])
+                self._grip_targets[key] = initial
+                # Only the near-closed reset pose is eligible. A loaded hand
+                # must never be opened on restart or after handback.
+                if (self.config.preopen and not self.config.observe_only and servo is not None
+                        and servo.phase.value == "idle" and initial >= -8.):
+                    self._preopening.add(side)
+            if side in self._preopening:
+                target = servo.cfg.gripper_open_deg
+                step = servo.cfg.gripper_speed_deg_s * dt * servo.cfg.speed_scale
+                self._grip_targets[key] = max(target, self._grip_targets[key] - step)
+                if self._grip_targets[key] <= target:
+                    self._preopening.discard(side)
+        overrides.update(self._grip_targets)
 
     def _start_detectors(self, wrist_queries: dict[str, list[str]]) -> None:
         cfg = self.config
@@ -186,6 +284,9 @@ class IbvsAssistStrategy(BaseStrategy):
         last_log = 0.0
         recorder = RolloutVideoRecorder(self._run_dir(), cfg.fps)
         self._video_detections = {}
+        self._pad_centers: dict[str, dict[int, tuple[float, float]]] = {}
+        self._track_trails: dict[str, deque[tuple[int, tuple[int, int]]]] = {}
+        self._saved_traces: set[str] = set()
         try:
             engine.resume()
             logger.info("[IBVS] ibvs_assist 控制迴圈開始（%s）", "觀察模式" if self.config.observe_only else "會接手")
@@ -200,8 +301,13 @@ class IbvsAssistStrategy(BaseStrategy):
 
                 with timer.section("observe"):
                     obs = robot.get_observation()
+                    if self.config.lock_left:
+                        self._lock_left_once(obs)
                 with timer.section("ibvs"):
                     self._overrides = self._update_servos(obs, now - start, dt, engine, interpolator)
+                    if self.config.tray_place and not self.config.observe_only:
+                        self._update_placement(obs, dt, self._overrides)
+                    self._retain_gripper_targets(obs, self._overrides, dt)
                 annotated = self._annotate_video_frames(obs)
                 recorder.submit(now - start, self._camera_frames(obs), annotated)
                 with timer.section("process_obs"):
@@ -211,20 +317,32 @@ class IbvsAssistStrategy(BaseStrategy):
 
                 action_dict = send_next_action(obs_processed, obs, ctx, interpolator, timer)
                 if action_dict is None and self._overrides:
-                    self._orig_send(dict(self._overrides))     # ACT 還沒有動作時，接手的手臂照樣前進
+                    self._send_controlled_action({})  # ACT 尚無動作時仍送出夾爪和 IBVS 命令
                 with timer.section("telemetry"):
                     self._log_telemetry(obs_processed, action_dict, ctx.runtime)
                 with timer.section("query"):
                     engine.pump_query(obs_processed)
 
-                if now - last_log > 1.0 and any(s.active for s in self._servos.values()):
+                if now - last_log > 1.0 and (self._placements or any(s.active for s in self._servos.values())):
                     last_log = now
-                    logger.info("[IBVS] " + "  ".join(s.status() for s in self._servos.values()))
+                    logger.info("[IBVS] " + "  ".join(
+                        f"[{side}] {self._control_label(side)} {self._placements[side].status()}"
+                        if side in self._placements else servo.status() for side, servo in self._servos.items()))
                 timer.wait()
         finally:
             try:
-                recorder.close()
+                for side, placement in getattr(self, "_placements", {}).items():
+                    self._save_trace(f"{side}_place", placement)
+                # A second interrupt may terminate the process before teardown.
+                for side, servo in self._servos.items():
+                    if servo.active:
+                        try:
+                            self._save_trace(side, servo)
+                            self._saved_traces.add(side)
+                        except OSError:
+                            logger.exception("[IBVS] %s 紀錄寫入失敗，結束清理時重試", side)
             finally:
+                recorder.close()
                 logger.info("[IBVS] 結束：" + "  ".join(s.status() for s in self._servos.values()))
                 timer.log_run_summary()
 
@@ -234,6 +352,26 @@ class IbvsAssistStrategy(BaseStrategy):
             name: None if obs.get(name) is None else np.asarray(obs[name])
             for name in ("ego", "wrist_left", "wrist_right")
         }
+
+    def _control_label(self, side: str) -> str:
+        if place := getattr(self, "_placements", {}).get(side):
+            if place.phase == "carry":
+                return "ACT / CARRY"
+            mode = "PINN" if getattr(place, "body_depth_mode", "rgbd") == "pinn" and place.phase == "align" else "IBVS"
+            return mode + " / " + ("PLACE XY" if place.phase == "align" else place.phase.upper())
+        if side == "left" and getattr(self, "_locked_left", None):
+            return "FROZEN"
+        if side in self._frozen:
+            return "FROZEN"
+        servo = self._servos.get(side)
+        if servo is None or not servo.active:
+            return "ACT"
+        phase = servo.phase.value
+        if phase == "servo":
+            phase = "TCP" if servo._stroke is not None else "ALIGN"
+            if phase == "ALIGN" and getattr(servo, "trace", None) and servo.trace[-1].get("pinn_mode") == "active":
+                return "PINN / ALIGN"
+        return f"IBVS / {phase.upper()}"
 
     def _annotate_video_frames(self, obs: dict) -> dict[str, np.ndarray | None]:
         import cv2
@@ -245,12 +383,19 @@ class IbvsAssistStrategy(BaseStrategy):
                 annotated[camera] = None
                 continue
             image = np.array(frame, dtype=np.uint8, copy=True)
-            side = camera.removeprefix("wrist_") if camera != "ego" else None
+            if camera == "ego":
+                if tray := getattr(self, "_tray", None):
+                    for arm, target in tray.targets.items():
+                        x, y = tray.project(target)
+                        cv2.drawMarker(image, (x, y), (255, 211, 65), cv2.MARKER_CROSS, 18, 2)
+                        cv2.putText(image, arm[0].upper(), (x+10, y-6), cv2.FONT_HERSHEY_SIMPLEX,
+                                    .5, (255, 211, 65), 2, cv2.LINE_AA)
+                draw_ego_modes(image, self._control_label("left"), self._control_label("right"))
+                annotated[camera] = image
+                continue
+            side = camera.removeprefix("wrist_")
             servo = self._servos.get(side) if side is not None else None
             detection = self._video_detections.get(side) if side is not None else None
-            if servo is not None:
-                target_x, target_y = round(servo.u_star), round(servo.v_star)
-                cv2.drawMarker(image, (target_x, target_y), (255, 255, 0), cv2.MARKER_CROSS, 14, 2)
             if detection is not None and detection.rgb is not None:
                 for box in detection.boxes:
                     if box.mask is not None and box.mask.shape == image.shape[:2]:
@@ -270,25 +415,81 @@ class IbvsAssistStrategy(BaseStrategy):
                         1,
                         cv2.LINE_AA,
                     )
-                if servo is not None and servo.tracked is not None:
-                    frame_id, box = servo.tracked
-                    if frame_id == detection.frame_id:
-                        u, v = servo.feature(box)
-                        cv2.circle(image, (round(u), round(v)), 6, (255, 0, 0), -1, cv2.LINE_AA)
-                        cv2.putText(
-                            image,
-                            "TRACK",
-                            (round(u) + 7, round(v) - 7),
-                            cv2.FONT_HERSHEY_SIMPLEX,
-                            0.4,
-                            (255, 0, 0),
-                            1,
-                            cv2.LINE_AA,
-                        )
             phase = servo.phase.value if servo is not None else "no detector"
+            if side == "left" and getattr(self, "_locked_left", None):
+                phase = "FROZEN"
+            trail = None
+            if servo is not None and servo.tracked is not None and phase in ("idle", "servo", "close"):
+                frame_id, box = servo.tracked
+                fresh = detection is not None and frame_id == detection.frame_id
+                if fresh and detection.rgb is not None:
+                    point = servo.feature(box)
+                    u, v = map(round, point)
+                    trail = self._track_trails.setdefault(side, deque(maxlen=TRACK_TRAIL_POINTS))
+                    if not trail or frame_id != trail[-1][0]:
+                        trail.append((frame_id, (u, v)))
+                    self._draw_world_up(image, point, servo.projected_world_up(point))
+                    cv2.putText(image, "TRACK", (u + 7, v - 7), cv2.FONT_HERSHEY_SIMPLEX,
+                                0.4, (255, 0, 0), 1, cv2.LINE_AA)
+            if trail is None:
+                self._track_trails.pop(side, None)
+            if place := getattr(self, "_placements", {}).get(side):
+                phase = f"{place.phase} {place.reason}"
+            live = (phase in ("servo", "close") and servo.camera_range_m is not None
+                    and bool(servo.trace) and "camera_range_mm" in servo.trace[-1])
+            row = servo.trace[-1] if live and servo.trace else {}
+            if row.get("fusion"):
+                mode = row["fusion"]
+                if row.get("range_limited"):
+                    mode += " | WORLD LIMIT"
+                if row.get("depth_rejected"):
+                    mode += " | Z rejected"
+                if row.get("pad_blocked"):
+                    mode += " | PAD"
+                cv2.putText(image, mode, (8, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+                if "pad_left_px" in row and detection is not None and row["frame"] == detection.frame_id:
+                    y = row["pad_row"]
+                    for x in (row["pad_left_px"], row["pad_right_px"]):
+                        cv2.line(image, (round(x), y - 8), (round(x), y + 8), (255, 150, 50), 2)
+            # The wrist camera is fixed to the hand. Keep one center per side
+            # across ACT, IBVS, closing, lifting and handback, even without a mask.
+            samples = self._pad_centers.setdefault(side, {})
+            if (len(samples) < 7 and detection is not None and detection.rgb is not None
+                    and detection.frame_id not in samples):
+                midpoint = pad_midpoint(detection.rgb)
+                if midpoint is not None:
+                    samples[detection.frame_id] = midpoint
+            if samples:
+                x, y = np.median(list(samples.values()), axis=0)
+                cv2.drawMarker(image, (round(x), round(y)), (255, 255, 0), cv2.MARKER_CROSS, 14, 2)
+            wait = ""
+            if row.get("tcp_level"):
+                wait = " | LEVEL TCP"
+            elif row.get("line_realign"):
+                wait = " | REALIGN TCP"
+            elif row.get("wrist_wait"):
+                wait = " | WAIT WRIST"
+            elif row.get("reach_wait"):
+                wait = " | WAIT JOINT"
+            elif row.get("travel_wait"):
+                wait = " | WAIT TCP"
+            if row.get("pitch_nudge_step_deg"):
+                wait = f" | J7 +{row['pitch_nudge_deg']:.2f} deg"
+            if servo is not None and servo.motion_paused:
+                wait = " | WAIT"
+                if row.get("pad_blocked"):
+                    wait += " PAD"
+                elif row.get("cross_wait"):
+                    wait += " PATH"
+                elif row.get("open_wait"):
+                    wait += " OPEN"
+                elif "range_keep_trim" in row:
+                    wait += " D405"
+            elif servo is not None and servo.waiting_for_track:
+                wait = " | WAIT TRACK"
             cv2.putText(
                 image,
-                f"{camera} | {phase}",
+                f"{camera} | {phase}{wait}",
                 (8, 20),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.5,
@@ -296,6 +497,34 @@ class IbvsAssistStrategy(BaseStrategy):
                 1,
                 cv2.LINE_AA,
             )
+            if servo is not None and servo.active and servo.pitch_deg is not None:
+                distance = f"{servo.camera_range_m * 1000:.0f}" if live else "--"
+                angles = f"Pitch {servo.pitch_deg:+.2f} deg"
+                if "jaw_error_deg" in row:
+                    angles += f" | Jaw err {row['jaw_error_deg']:.2f} deg"
+                label = f"D405 {distance} mm"
+                if phase == "lift":
+                    label = f"Lift {servo._lift_travel * 1000:.1f}/{servo.cfg.lift_m * 1000:.0f} mm"
+                elif "tcp_plan_mm" in row:
+                    label = f"TCP {row['tcp_done_mm']:.1f}/{row['tcp_plan_mm']:.1f} mm"
+                elif row.get("align_only"):
+                    label = f"ALIGN {distance} mm"
+                if "remaining_mm" in row:
+                    label += f" | Axial {row['remaining_mm']:.1f} mm"
+                color = (255, 75, 50) if servo.motion_paused else (255, 255, 255)
+                # Different stroke widths change glyph spacing in OpenCV 5.
+                # Render each line once on a darkened backing.
+                font = cv2.FONT_HERSHEY_SIMPLEX
+                width = max(cv2.getTextSize(line, font, .48, 1)[0][0] for line in (angles, label))
+                panel = image[-46:, :width + 16]
+                cv2.addWeighted(panel, .35, np.zeros_like(panel), .65, 0., dst=panel)
+                for line, offset in ((angles, 29), (label, 9)):
+                    cv2.putText(image, line, (8, image.shape[0] - offset), font, .48, color, 1, cv2.LINE_AA)
+            if trail:
+                for i, ((_, start), (_, end)) in enumerate(pairwise(trail), 1):
+                    red = 100 + 155 * i // (len(trail) - 1)
+                    cv2.line(image, start, end, (red, 36, 30), 2, cv2.LINE_AA)
+                cv2.circle(image, trail[-1][1], 6, (255, 0, 0), -1, cv2.LINE_AA)
             annotated[camera] = image
         return annotated
 
@@ -309,15 +538,16 @@ class IbvsAssistStrategy(BaseStrategy):
         self._tick = getattr(self, "_tick", 0) + 1
         any_active = any(s.active for s in self._servos.values())
         for side, servo in self._servos.items():
-            if servo.phase.value in ("done", "aborted"):
+            if servo.phase.value == "done":
                 continue
             cam_name, cam = self._cams[side]
             rgb = obs.get(cam_name)
-            # 偵測排程：已完成 / 中止的手臂不再偵測；有手臂接手時，閒置手臂降頻，讓接手的手臂偵測更快
+            # 偵測排程：已完成的手臂不再偵測；有手臂接手時，閒置手臂降頻，讓接手的手臂偵測更快
             if any_active and not servo.active:
                 want = self._tick % max(self.config.idle_detect_every, 1) == 0
             else:
                 want = True
+            guard = None
             capture = "缺少腕部影像" if rgb is None else "等待新影格"
             if rgb is not None and want:
                 try:
@@ -330,6 +560,9 @@ class IbvsAssistStrategy(BaseStrategy):
                         self._last_capture[side] = stamp
                         depth_m = depth.squeeze(-1).astype(np.float32) * self._depth_scale[side]
                         self._detector.submit(cam_name, color, depth_m, captured_at=stamp)
+                        if servo.playing_stroke:
+                            # Do not wait for YOLO inference to issue timed samples.
+                            guard = Detection(cam_name, self._tick, stamp, [], depth_m)
             result = self._detector.latest(cam_name)
             self._video_detections[side] = result
             if elapsed < self.config.min_policy_time_s:
@@ -338,15 +571,41 @@ class IbvsAssistStrategy(BaseStrategy):
             joints = np.array([float(obs[f"{side}_joint_{i}.pos"]) for i in range(1, 8)])
             age = time.perf_counter() - result.t if result is not None else 0.0
             det = result if result is not None and age <= servo.cfg.hold_if_stale_s else None
-            cmd = servo.update(joints, float(obs[f"{side}_gripper.pos"]), det, dt)
+            if servo.playing_stroke:
+                det = guard
+                age = time.perf_counter() - self._last_capture.get(side, -1.)
+            lifting = servo.phase.value == "lift"
+            hold = getattr(self, "_grip_holds", {}).get(side)
+            feedback = {}
+            if isinstance(hold, ContactGrip) and (lifting or servo.phase.value == "close"):
+                feedback["grip_feedback"] = self._read_grip(side)
+            cmd = servo.update(joints, float(obs[f"{side}_gripper.pos"]), det, dt, age, **feedback)
+            if isinstance(hold, ContactGrip) and not lifting and servo.phase.value == "lift":
+                logger.info("[GRIP] %s 目標 %.3f Nm，回授上限 %.3f Nm，命令 %.2f°",
+                            side, hold.reference_nm, hold.limit_nm, hold.request)
+            if lifting and hold is not None and not isinstance(hold, ContactGrip):
+                pos, torque = self._read_grip(side)
+                hold.sample(pos, torque)
+                servo.trace[-1].update(grip_feedback_deg=pos, grip_nm=torque)
+                if servo.phase.value == "done":
+                    hold.latch(servo._grip_cmd)
+                    logger.info("[IBVS] %s 延續抬升夾持，命令 %.2f°，開度 %s°，馬達扭矩參考 %s Nm",
+                                side, hold.target_deg, hold.loaded_deg, hold.reference_nm)
             if not was_active:
                 if result is not None and self._logged_frame.get(side) != result.frame_id:
                     self._logged_frame[side] = result.frame_id
                     score = max((b.score for b in result.boxes), default=0.0)
                     if result.rgb is not None and (side not in self._preview or score > self._preview[side][0]):
                         self._preview[side] = (score, result.rgb.copy())
-                    logger.info("[IBVS] %s frame=%d age=%.0fms boxes=%d score=%.2f %s", side, result.frame_id,
-                                age * 1000, len(result.boxes), score, servo.trigger_status if det else "影格過期")
+                    message = "[IBVS] %s frame=%d age=%.0fms boxes=%d score=%.2f %s"
+                    status = servo.trigger_status if det is not None else "影格過期"
+                    args = (side, result.frame_id, age * 1000, len(result.boxes), score, status)
+                    if det is not None and not result.boxes:
+                        # 空影格只寫入本次 ibvs.log，不送到終端。
+                        self._log_handler.handle(logger.makeRecord(logger.name, logging.INFO, __file__, 0,
+                                                                   message, args, None))
+                    else:
+                        logger.info(message, *args)
                     self._idle_report[side] = elapsed
                 elif elapsed - self._idle_report.get(side, -1.0) >= 1.0:
                     logger.info("[IBVS] %s 尚無新偵測結果，%s", side, capture)
@@ -355,14 +614,10 @@ class IbvsAssistStrategy(BaseStrategy):
                 overrides.update(cmd)
             if not was_active and servo.active:
                 self._save_snapshot(side, rgb, det, "takeover")
-            if servo.aborting and side not in self._abort_saved:
-                self._abort_saved.add(side)              # 中止當下的影像（抬高之前），看得出為什麼跟丟
-                self._save_snapshot(side, rgb, det, "aborted")
             if was_active and not servo.active:
                 handback = True
                 self._soften_handback(side)
-                if not (servo.phase.value == "aborted" and side in self._abort_saved):
-                    self._save_snapshot(side, rgb, det, servo.phase.value)
+                self._save_snapshot(side, rgb, det, servo.phase.value)
                 self._save_trace(side, servo)
         handback |= self._freeze_others(obs, overrides)
         if handback:
@@ -370,6 +625,78 @@ class IbvsAssistStrategy(BaseStrategy):
             engine.reset()
             interpolator.reset()
         return overrides
+
+    def _update_placement(self, obs: dict, dt: float, overrides: dict[str, float]) -> None:
+        """Acquire the empty tray early and use fresh motor states only after lift."""
+        for side, servo in self._servos.items():
+            if side not in self._placements and servo.phase.value == "done":
+                width = servo._stroke.width_mm if servo._stroke else 60.
+                self._placements[side] = Placement(side, servo.model, servo._lift_start[2],
+                                                    width / 2000, time.perf_counter(),
+                                                    grip_target=servo._grip_cmd,
+                                                    hold=getattr(self, "_grip_holds", {}).get(side),
+                                                    pinn=servo.pinn, pinn_shadow=servo.cfg.pinn_shadow)
+        if self._tray is not None and not self._placements:
+            return
+        rgb, depth, stamp = None, None, -1.
+        try:
+            rgb, raw, stamp = self._ego.read_latest_rgbd(max_age_ms=120)
+        except (TimeoutError, RuntimeError):
+            pass
+        else:
+            depth = raw.reshape(rgb.shape[:2]).astype(np.float32) * self._ego_scale
+            if self._tray is None and stamp > self._tray_stamp:
+                self._tray_stamp = stamp
+                tray = Tray.locate(rgb, depth, self._ego_intr)
+                if tray is None:
+                    self._tray_hits = 0
+                else:
+                    previous = self._tray_candidate
+                    stable = previous and all(np.linalg.norm(tray.targets[k]-previous.targets[k]) < .008
+                                              for k in tray.targets)
+                    self._tray_hits = self._tray_hits + 1 if stable else 1
+                    self._tray_candidate = tray
+                    if self._tray_hits >= 5:
+                        self._tray = tray
+                        logger.info("[IBVS] 托盤左右放置點已鎖定 %s",
+                                    {k: tray.project(v) for k, v in tray.targets.items()})
+        for side, place in self._placements.items():
+            if place.phase == "placed":
+                overrides.update(place.command())
+                continue
+            previous_phase = place.phase
+            keys = [f"{side}_{name}.pos" for name in ARM_JOINTS]
+            last = place.model.deg_to_q([self._last_sent.get(k, obs[k]) for k in keys])
+            if place.q_cmd is None:
+                place.q_cmd = last.copy()
+            try:
+                arm = getattr(self._robot, f"{side}_arm")
+                states = arm.bus.sync_read_all_states(require_fresh=True)
+                degrees = np.array([states[name]["position"] for name in ARM_JOINTS])
+                torque = np.array([states[name]["torque"] for name in ARM_JOINTS])
+                gripper = states["gripper"]
+                grip = float(gripper["position"])
+                grip_nm = float(gripper.get("torque", np.nan))
+                if not np.isfinite(np.r_[degrees, torque, grip]).all():
+                    raise ValueError("invalid feedback")
+                q = place.model.deg_to_q(degrees)
+                load = motor_load(place.model, q, torque)
+            except (OSError, KeyError, ValueError, RuntimeError) as exc:
+                if place.reason != "MOTOR":
+                    logger.warning("[IBVS] %s 馬達回授無效，暫停放置：%s", side, exc)
+                if place.hold is not None and place.phase != "release":
+                    place.grip = place.hold.command(np.nan, np.nan, dt)
+                overrides.update(place.pause("MOTOR"))
+                continue
+            overrides.update(place.update(time.perf_counter(), dt*self.config.ibvs_speed_scale,
+                                           q, grip, load, self._tray, rgb, depth, stamp, last,
+                                           grip_torque=grip_nm))
+            place.trace[-1].update(reason=place.reason, grip_cmd_deg=place.grip, grip_nm=grip_nm,
+                                   grip_temp_mos=gripper.get("temp_mos"), grip_temp_rotor=gripper.get("temp_rotor"),
+                                   **{f"j{i}_nm": round(float(v),4) for i,v in enumerate(torque,1)})
+            if previous_phase != place.phase:
+                logger.info("[IBVS] %s 放置 %s -> %s %s", side, previous_phase, place.phase,
+                            "瓶心連續三幀位於托盤上方" if previous_phase == "carry" else place.reason)
 
     def _freeze_others(self, obs: dict, overrides: dict[str, float]) -> bool:
         """freeze_other_arm：有手臂在 IBVS 時，其他手臂保持最後一次命令的姿態（含夾爪）。
@@ -426,7 +753,7 @@ class IbvsAssistStrategy(BaseStrategy):
         return self._run_path
 
     def _save_snapshot(self, side: str, rgb, det, tag: str) -> None:
-        """接手、中止、完成時存下腕部影像，只畫夾爪在追蹤的那一個框（鎖定的瓶子）。"""
+        """接手與完成時存下腕部影像，只畫夾爪在追蹤的那一個框（鎖定的瓶子）。"""
         if tag == "takeover" and det is not None and det.rgb is not None:
             rgb = det.rgb
         if rgb is None:
@@ -445,7 +772,9 @@ class IbvsAssistStrategy(BaseStrategy):
                 cv2.putText(img, f"{b.score:.2f}", (int(b.x0) + 2, int(b.y0) + 14), cv2.FONT_HERSHEY_SIMPLEX,
                             0.45, (0, 255, 0), 1)
                 if tag == "takeover":
-                    self._draw_red_point(img, *servo.feature(b), "BOTTLE")
+                    point = servo.feature(b)
+                    self._draw_world_up(img, point, servo.projected_world_up(point), bgr=True)
+                    self._draw_red_point(img, *point, "TRACK")
             else:
                 cv2.putText(img, "locked bottle not detected in this frame", (6, 16), cv2.FONT_HERSHEY_SIMPLEX,
                             0.45, (0, 0, 255), 1)
@@ -456,6 +785,26 @@ class IbvsAssistStrategy(BaseStrategy):
             logger.info("[IBVS] 影像已存：%s", path)
         except Exception:  # noqa: BLE001
             logger.exception("[IBVS] 存影像失敗")
+
+    @staticmethod
+    def _draw_world_up(
+        image: np.ndarray, point: np.ndarray, direction: np.ndarray | None, *, bgr: bool = False
+    ) -> None:
+        import cv2
+
+        if direction is None:
+            return
+        h, w = image.shape[:2]
+        delta = direction * (0.32 * h)
+        start, end = (tuple(np.rint(p).astype(int)) for p in (point - delta, point + delta))
+        visible, start, end = cv2.clipLine((3, 3, w - 6, h - 6), start, end)
+        if not visible:
+            return
+        color = (255, 255, 0) if bgr else (0, 255, 255)
+        for ink, width in (((0, 0, 0), 4), (color, 2)):
+            cv2.arrowedLine(image, start, end, ink, width, cv2.LINE_AA, tipLength=0.1)
+            origin = (max(1, min(w - 55, end[0] + 7)), max(33, min(h - 4, end[1] + 5 if end[1] > 30 else 45)))
+            cv2.putText(image, "World Z", origin, cv2.FONT_HERSHEY_SIMPLEX, 0.38, ink, width - 1, cv2.LINE_AA)
 
     @staticmethod
     def _draw_red_point(img: np.ndarray, u: float, v: float, label: str) -> None:
@@ -492,6 +841,15 @@ class IbvsAssistStrategy(BaseStrategy):
     def teardown(self, ctx: RolloutContext) -> None:
         if hasattr(self, "_orig_send"):
             ctx.hardware.robot_wrapper.send_action = self._orig_send
+            robot = ctx.hardware.robot_wrapper.inner
+            robot._grasp_return_limits = {}
+            for side, hold in getattr(self, "_grip_holds", {}).items():
+                place = getattr(self, "_placements", {}).get(side)
+                if place is not None and place.phase in ("release", "placed"):
+                    continue
+                if isinstance(hold, ContactGrip) and hold.request is not None and not hold.slipping:
+                    robot._grasp_return_limits[f"{side}_gripper.pos"] = hold.request
+            robot._grasp_returning = True
         if getattr(self, "_detector", None) is not None:
             self._detector.stop()
         for side, servo in getattr(self, "_servos", {}).items():
@@ -503,7 +861,7 @@ class IbvsAssistStrategy(BaseStrategy):
                     cv2.imwrite(path, cv2.cvtColor(self._preview[side][1], cv2.COLOR_RGB2BGR))
                 except Exception:
                     logger.exception("[IBVS] 無法儲存 %s 待機影像", side)
-            if servo.active:                       # 被中斷時也把接手紀錄存下來
+            if servo.active and side not in getattr(self, "_saved_traces", set()):
                 self._save_trace(side, servo)
         try:
             super().teardown(ctx)

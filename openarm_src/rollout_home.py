@@ -27,6 +27,7 @@ rollout_home.py — 在 lerobot-rollout 開始推論前，先把 OpenArm followe
     OPENARM_MAX_STEP_DEG      每拍關節最多移動幾度，預設 4（30 fps ≈ 120°/s）
     OPENARM_MAX_STEP_GRIPPER  每拍夾爪最多移動幾度，預設 15
 """
+import math
 import os
 import sys
 import time
@@ -113,6 +114,23 @@ def _guard_off(robot):
     robot._step_guard = None
 
 
+def _bound_return_grippers(robot, action: dict[str, float]) -> dict[str, float]:
+    """Bound the two shutdown interpolations even when the encoder reads past a stop."""
+    bounded = action.copy()
+    for side in ("left", "right"):
+        key = f"{side}_gripper.pos"
+        if key not in action:
+            continue
+        lo, hi = getattr(robot, f"{side}_arm").config.joint_limits["gripper"]
+        value = float(action[key])
+        if not math.isfinite(value):
+            raise ValueError(f"Invalid return position for {key}")
+        # Neither return segment may squeeze a still-held object toward zero.
+        ceiling = getattr(robot, "_grasp_return_limits", {}).get(key, hi)
+        bounded[key] = max(lo, min(hi, ceiling, value))
+    return bounded
+
+
 def install_patches():
     if DEFAULT_GRIPPER_SCALE <= 0:
         sys.exit(f"OPENARM_GRIPPER_SCALE 必須 > 0（目前 {DEFAULT_GRIPPER_SCALE}）")
@@ -138,6 +156,8 @@ def install_patches():
             if any(abs(float(clamped[k]) - float(action[k])) > 1e-6 for k in action if k.endswith(".pos")):
                 self._guard_hits += 1
             action = clamped
+        if getattr(self, "_grasp_returning", False):
+            action = _bound_return_grippers(self, action)
         return orig_send_action(self, action, *args, **kwargs)
 
     def disconnect(self, *args, **kwargs):
@@ -146,6 +166,7 @@ def install_patches():
         return orig_disconnect(self, *args, **kwargs)
 
     def connect(self, *args, **kwargs):
+        self._grasp_returning = False
         orig_connect(self, *args, **kwargs)
         if NO_HOME:
             print("\n[home] --no-home：不移到起始姿態，從目前姿態開始")
