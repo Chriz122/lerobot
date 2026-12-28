@@ -2,6 +2,7 @@
 
 執行：PYTHONPATH=$HOME/lerobot pytest openarm_src/grasp/test_ibvs_assist.py
 """
+from collections import deque
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -175,13 +176,16 @@ def test_wrist_video_shows_pitch_and_jaw_error_together(monkeypatch) -> None:
     assert any("Axial 131.5 mm" in label for label in labels)
 
 
-def test_world_up_arrow_crosses_track_point() -> None:
+def test_world_up_line_crosses_track_point() -> None:
 
     image = np.zeros((240, 424, 3), dtype=np.uint8)
     point = np.array([225., 18.])
     IbvsAssistStrategy._draw_world_up(image, point, np.array([0., -1.]))
-    np.testing.assert_array_equal(image[18, 225], [0, 255, 255])
-    np.testing.assert_array_equal(image[60, 225], [0, 255, 255])
+    assert not image[:, :223].any() and not image[:, 228:].any()
+    for y in (18, 60):
+        # The single-pixel anti-aliased cyan stroke has a dimmer edge.
+        assert image[y, 225, 0] == 0 and image[y, 225, 1] == image[y, 225, 2] > 200
+        assert image[y, 224, 1] < 100 and image[y, 226, 1] < 100
 
 
 def test_fusion_video_freezes_median_of_first_seven_distinct_pad_midpoints(monkeypatch) -> None:
@@ -280,6 +284,17 @@ def test_playback_uses_camera_depth_without_detector_result(monkeypatch) -> None
     assert guard.boxes == [] and np.allclose(guard.depth_m, .065)
     st._update_servos(obs, 5, 1 / 30, Mock(), Mock())
     assert servo.update.call_args.args[2] is None
+    servo.at_endpoint = True
+    st._robot = Mock()
+    read = st._robot.right_arm.bus.sync_read_all_states
+    read.return_value = {f"joint_{i}": {"position": float(i), "torque": i / 10} for i in range(1, 8)}
+    st._update_servos(obs, 5, 1 / 30, Mock(), Mock())
+    read.assert_called_once_with(require_fresh=True)
+    np.testing.assert_allclose(servo.update.call_args.args[0], np.arange(1, 8))
+    np.testing.assert_allclose(servo.update.call_args.kwargs["arm_torque"], np.arange(1, 8) / 10)
+    read.side_effect = ConnectionError("stale")
+    st._update_servos(obs, 5, 1 / 30, Mock(), Mock())
+    assert np.isnan(servo.update.call_args.kwargs["arm_torque"]).all()
 
 
 def test_both_wrist_crosses_stay_at_pad_centers_after_handback() -> None:
@@ -367,12 +382,15 @@ def test_place_motor_dropout_blocks_act_and_keeps_load() -> None:
     st._tray = None
     st._ego = Mock()
     st._ego.read_latest_rgbd.side_effect = TimeoutError()
+    st._start_tray_search()
     st._robot = Mock()
     bus = st._robot.right_arm.bus
     bus.sync_read_all_states.side_effect = ConnectionError("stale")
     obs = {f"right_{name}.pos": 0. for name in ARM_JOINTS}
     overrides = {}
     st._update_placement(obs, 1/30, overrides)
+    st._tray_worker.shutdown()
+    assert st._tray_info["tray_status"] == "stale_rgbd"
     bus.sync_read_all_states.assert_called_once_with(require_fresh=True)
     assert st._placements["right"].reason == "MOTOR"
     assert set(overrides) == set(obs) | {"right_gripper.pos"}
@@ -412,6 +430,7 @@ def test_carry_uses_act_color_and_keeps_lift_target() -> None:
     place = Placement("right", Mock(), .35, .03, 0., grip_target=-2.)
     place.trace.append({})
     st._placements = {"right": place}
+    assert st._control_label("right") == "ACT"
     image = np.zeros((480, 640, 3), dtype=np.uint8)
     draw_ego_modes(image, st._control_label("left"), st._control_label("right"))
     np.testing.assert_array_equal(image[5, 321], [75, 226, 198])
@@ -548,3 +567,47 @@ def test_215527_left_pose_overrides_act_and_interpolation() -> None:
     assert st._send_controlled_action({}) == pose
     action = dict.fromkeys(pose, -10.) | {"right_joint_1.pos": 42.}
     assert st._send_controlled_action(action) == pose | {"right_joint_1.pos": 42.}
+
+
+def test_011403_count_uses_distinct_ego_frames_then_freezes() -> None:
+    from openarm_src.grasp.detector import Box, Detection
+
+    st = _strategy(freeze=False)
+    st._servos = {}
+    st._placements = {}
+    st._detector = Mock()
+    st._count_history = deque(maxlen=7)
+    st._count_stamp = st._count_frame = -1
+    st._bottle_count = 0
+    boxes = [Box(400, 160, 500, 350, .84), Box(100, 160, 200, 350, .82)]
+    for i, count in enumerate([1, 0, 1, 2, 1, 1, 1, 2]):
+        st._detector.latest.return_value = Detection("ego", i, float(i), boxes[:count])
+        for _ in range(3):
+            st._count_bottles(None, float(i))
+        assert st._bottle_count == (1 if i >= 6 else 0)
+
+
+def test_wrist_has_no_top_left_status_or_fusion_caption() -> None:
+    st = _strategy(freeze=False)
+    st._video_detections = {}
+    for servo in st._servos.values():
+        servo.phase = SimpleNamespace(value="servo")
+        servo.tracked = None
+        servo.camera_range_m = .1
+        servo.trace = [dict(fusion="visual", camera_range_mm=100, pad_blocked=1)]
+    frames = {f"wrist_{side}": np.full((240, 424, 3), 42, np.uint8) for side in st._servos}
+    annotated = st._annotate_video_frames(frames)
+    for key in frames:
+        np.testing.assert_array_equal(annotated[key][:50], frames[key][:50])
+
+
+def test_place_once_stops_only_after_completed_opening() -> None:
+    st = _strategy(freeze=False)
+    st.config.place_once = True
+    st._placements = {}
+    assert not st._placement_finished()
+    for phase in ("carry", "align", "lower", "release", "placed"):
+        st._placements["right"] = SimpleNamespace(phase=phase)
+        assert st._placement_finished() == (phase == "placed")
+    st.config.place_once = False
+    assert not st._placement_finished()

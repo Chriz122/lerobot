@@ -1293,7 +1293,11 @@ def test_tcp_arrival_closes_then_lifts_50mm_before_act() -> None:
         if servo.phase == Phase.LIFT:
             assert not servo.playing_stroke and cmd["right_gripper.pos"] == 0.
             if lift_start is None:
-                lift_start = servo.model.fk(servo.model.deg_to_q(obs))[1]
+                grasp_r, lift_start = servo.model.fk(servo.model.deg_to_q(obs))
+                np.testing.assert_allclose(
+                    (lift_start + grasp_r @ servo.grasp_offset_tcp)[:2], servo._stroke.bottle_center[:2],
+                    atol=1e-8,
+                )
         if cmd is None:
             break
         row = servo.trace[-1]
@@ -1872,3 +1876,98 @@ def test_contact_grip_survives_lift_without_zero_target(compliance_deg_per_nm: f
     assert servo.contact_grip.limit_nm == pytest.approx(servo.contact_grip.reference_nm * 1.25)
     if compliance_deg_per_nm:
         assert servo.contact_grip.hold_deg - servo.contact_grip.loaded_deg > 2.
+
+
+def test_005246_pinn_three_consecutive_frames_then_play_and_close(monkeypatch: pytest.MonkeyPatch) -> None:
+    servo, obs, det = _tcp_fixture()
+    servo.cfg.pinn_seed = 124
+    servo.cfg.pinn_shadow = False
+    servo.pinn = Stable13(124)
+    assert servo.cfg.tcp_align_tol_m == .0025 and servo.cfg.tol_m == .002
+    errors = iter([.0024, .0025, .00251, .0024, .0023, .0025])
+
+    def transverse(error: np.ndarray, rotation: np.ndarray) -> np.ndarray:
+        return np.array([0., 0., next(errors)])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(servo, "_transverse", transverse)
+        for streak in (1, 2, 0, 1, 2, 3):
+            det.frame_id += 1
+            servo.update(obs, -62., det, 1 / 30)
+            assert servo.trace[-1]["align_streak"] == streak
+            assert (servo._stroke is not None) == (streak == 3)
+    assert servo.trace[-1]["tcp_lock"] == 1
+    for _ in range(220):
+        det.frame_id += 1
+        cmd = servo.update(obs, -62., det, 1 / 30)
+        if cmd["right_gripper.pos"] > -62.:
+            assert servo._reached
+            break
+        obs = np.array([cmd[f"right_joint_{j}.pos"] for j in range(1, 8)])
+    else:
+        pytest.fail("TCP playback did not lead to closure")
+    assert sum(row.get("tcp_lock", 0) for row in servo.trace) == 1
+
+
+@pytest.mark.parametrize("case", ["loaded", "stalled", "resistance", "missing"])
+def test_012447_trim_needs_motion_and_light_load(case: str) -> None:
+    from openarm_src.grasp.placement import ContactGrip
+
+    servo, obs, det = _tcp_fixture()
+    for _ in range(3):
+        det.frame_id += 1
+        servo.update(obs, -62., det, 1/30)
+    plan, stroke, model = servo._plan, servo._stroke, servo.model
+    plan.elapsed = plan.duration
+    servo._q_cmd = plan.joints[-1].copy()
+    rotation, _ = model.fk(servo._q_cmd)
+    start = move_tcp(model, servo._q_cmd, rotation.T @ (-stroke.axis * .00344 + [0., 0., .00171]))
+    servo.contact_grip = ContactGrip(25.)
+    servo._grip_cmd = -55.
+    grip = -55.
+    progress = 0.
+    for _ in range(420 if case == "loaded" else 45):
+        det.frame_id += 1
+        # Simulate the observed 0.13 mm movement and stiction until the
+        # extra command passes 0.70 mm. Then allow the joints to catch up.
+        if case != "stalled":
+            target = max(0., plan.extra_m - .00037)
+            if plan.extra_m < .00070:
+                target = min(.00013, target)
+            progress = min(target, progress + .00010)
+        q = move_tcp(model, start, model.fk(start)[0].T @ (stroke.axis * progress), n=3)
+        if servo.phase == Phase.LIFT:
+            q = lift_q
+        torque = model.pin.computeGeneralizedGravity(model.model, model.data, model._full_q(q))[model.v_idx].copy()
+        if case == "resistance" and plan.extra_m >= .00025:
+            torque += 3. * (stroke.axis @ model.fk(q)[0] @ model.jacobian_local(q)[:3])
+        if case == "missing":
+            torque[:] = np.nan
+        previous = servo.phase
+        effort = max(0., np.deg2rad(servo._grip_cmd - grip) * 25.)
+        cmd = servo.update(model.q_to_deg(q), grip, det, 1/30, arm_torque=torque*model.signs,
+                           grip_feedback=(grip, effort))
+        if case != "loaded":
+            assert not servo._reached and servo.phase == Phase.SERVO
+            continue
+        if servo.phase == Phase.CLOSE:
+            assert servo._last_err <= .0025
+        if servo.phase == Phase.LIFT:
+            if previous != Phase.LIFT:
+                assert 1.5 <= effort <= 1.875
+                lift_q = q
+            lift_q = lift_q + (servo._q_cmd - last_command)
+        if servo.phase == Phase.DONE:
+            break
+        last_command = servo._q_cmd.copy()
+        grip = min(-39., cmd["right_gripper.pos"])
+    if case == "loaded":
+        assert servo.phase == Phase.DONE, (servo.reason, servo.trace[-1])
+        assert .045 <= servo._lift_travel <= .055
+        assert any(row.get("trim_limit_mm") == .85 for row in servo.trace)
+    elif case == "missing":
+        assert plan.extra_m == 0 and servo.trace[-1]["trim_status"] == "motor_feedback"
+    elif case == "resistance":
+        assert plan.extra_m < .00035 and servo.trace[-1]["trim_status"] == "load_rise"
+    else:
+        assert plan.extra_m <= .000501 and servo.trace[-1]["trim_status"] == "lead"

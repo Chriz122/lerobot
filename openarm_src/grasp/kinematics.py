@@ -108,6 +108,7 @@ class ArmModel:
         damping: float = 0.02,
         *,
         locked_joints: np.ndarray | None = None,
+        rotation_weight: float = 1.0,
     ) -> np.ndarray:
         """Resolve a local TCP displacement [m, m, m, rad, rad, rad] into joint increments (rad).
 
@@ -115,6 +116,13 @@ class ArmModel:
         所以把「會越過限位」的關節從雅可比移除後重解。locked_joints 為布林遮罩，指定本次維持角度的關節。
         """
         jac = self.jacobian_local(q)
+        if rotation_weight != 1.0:
+            # Scale both sides of the angular task when a locked wrist makes
+            # exact translation and orientation tracking incompatible.
+            jac = jac.copy()
+            twist = twist.copy()
+            jac[3:] *= rotation_weight
+            twist[3:] *= rotation_weight
         deg = self.q_to_deg(q)
         free = np.ones(jac.shape[1], dtype=bool) if locked_joints is None else ~locked_joints
         dq = np.zeros(jac.shape[1])

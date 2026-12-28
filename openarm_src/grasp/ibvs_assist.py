@@ -14,10 +14,12 @@ ACT 只控制手臂關節，夾爪沿用初始開度或最後一筆 IBVS 命令�
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import time
 from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import pairwise
 
@@ -30,9 +32,10 @@ from lerobot.rollout.strategies.core import send_next_action
 from lerobot.utils.cycle_timer import CycleTimer
 
 from .detector import DEFAULT_MODEL, DEFAULT_SAM31_MODEL, DEFAULT_YOLOE_MODEL, AsyncDetector, Detection
+from .ego_calibration import TrayRegistration
 from .fusion import pad_midpoint
 from .kinematics import ARM_JOINTS
-from .placement import ContactGrip, GripHold, Placement, Tray, motor_load
+from .placement import ContactGrip, GripHold, Placement, Tray, motor_load, tray_mask
 from .video_recording import RolloutVideoRecorder, draw_ego_modes
 
 logger = logging.getLogger(__name__)
@@ -75,6 +78,7 @@ class IbvsAssistStrategyConfig(RolloutStrategyConfig):
     max_speed_m_s: float = 0.04
     ibvs_speed_scale: float = 1.0       # 夾取的移動與夾爪速度倍率
     tray_place: bool = False
+    place_once: bool = False
     lift_m: float = 0.05                # 夾取後交回 ACT 前的抬升距離
     trigger_max_px: float = 120.0       # 觸發時瓶子框中心離 s* 最多幾 px（畫面裡有別支手臂的瓶子時很重要）
     track_gate_m: float = 0.04          # 接手後只追鎖定的那支瓶子：框的瓶子點離鎖定位置（水平）最多幾 m
@@ -95,6 +99,8 @@ class IbvsAssistStrategy(BaseStrategy):
         from .servo import ArmGraspServo, GeometricTarget, ServoConfig
 
         cfg: IbvsAssistStrategyConfig = self.config
+        if cfg.place_once and (not cfg.tray_place or cfg.arms.strip() != "right" or not cfg.contact_grip):
+            raise ValueError("place_once requires right arm, tray_place and contact_grip")
         if not 0 < cfg.ibvs_speed_scale <= 1:
             raise ValueError("ibvs_speed_scale must be in (0, 1].")
         super().setup(ctx)
@@ -129,7 +135,6 @@ class IbvsAssistStrategy(BaseStrategy):
             logger.info("[IBVS] %s 連續 IBVS，接手參考距離 %.0f mm，手眼外參 %s",
                         side, cfg.pregrasp_m * 1000, calibration or "名義安裝值")
             fusion = getattr(cfg, f"fusion_{side}")
-            logger.info("[IBVS] %s 四法融合 %s", side, "啟用，容差 2 mm" if fusion else "關閉")
             servo_cfg = ServoConfig(trigger_score=cfg.trigger_score, trigger_frames=cfg.trigger_frames,
                                     pinn_seed=cfg.pinn_seed, pinn_shadow=cfg.pinn_shadow,
                                     bottle_fusion=fusion, tol_m=0.002 if fusion else 0.003,
@@ -139,6 +144,11 @@ class IbvsAssistStrategy(BaseStrategy):
                                     speed_scale=cfg.ibvs_speed_scale,
                                     trigger_max_px_from_target=cfg.trigger_max_px,
                                     track_gate_m=cfg.track_gate_m)
+            logger.info("[IBVS] %s 四法融合 %s，追蹤容差 %.1f mm", side, "啟用" if fusion else "關閉",
+                        servo_cfg.tol_m * 1000)
+            if servo_cfg.tcp_finish:
+                logger.info("[IBVS] %s TCP 對準容差 %.1f mm，連續三幀鎖定行程",
+                            side, servo_cfg.tcp_align_tol_m * 1000)
             self._servos[side] = ArmGraspServo(side, ArmModel(side), target, intr, (cam.width, cam.height),
                                                servo_cfg, observe_only=cfg.observe_only)
             self._cams[side] = (cam_name, cam)
@@ -156,13 +166,18 @@ class IbvsAssistStrategy(BaseStrategy):
                 self._grip_holds[side] = hold
         self._placements: dict[str, Placement] = {}
         self._tray: Tray | None = None
-        self._tray_candidate: Tray | None = None
-        self._tray_hits = 0
-        self._tray_stamp = -1.
-        if cfg.tray_place and not cfg.observe_only:
+        self._registrations: dict[str, TrayRegistration] = {}
+        if cfg.tray_place and not cfg.observe_only and not cfg.place_once:
             self._ego = robot.cameras["ego"]
             self._enable_depth(self._ego)
             self._ego_intr, self._ego_scale = self._intrinsics(self._ego)
+            self._start_tray_search()
+            self._registrations = {side: TrayRegistration() for side in self._servos}
+            queries["ego"] = ["bottle"]
+            self._bottle_count = 0
+            self._count_history: deque[int] = deque(maxlen=7)
+            self._count_frame = -1
+            self._count_stamp = -1.
         self._start_detectors(queries)
         self._overrides: dict[str, float] = {}
         self._grip_targets: dict[str, float] = {}
@@ -196,7 +211,12 @@ class IbvsAssistStrategy(BaseStrategy):
             command[f"{place.side}_gripper.pos"] = place.grip
         command.update(getattr(self, "_locked_left", {}))
         sent = self._orig_send(command)
-        self._last_sent.update({k: float(v) for k, v in sent.items() if k.endswith(".pos")})
+        # Joint tracking uses the actuator-side target after the step guard.
+        # Keep the controller's finger target independent of driver clipping.
+        self._last_sent.update({
+            k: float(v if k.endswith("_gripper.pos") else sent.get(k, v))
+            for k, v in command.items() if k.endswith(".pos")
+        })
         for side, place in getattr(self, "_placements", {}).items():
             key = f"{side}_gripper.pos"
             if place.trace and key in sent:
@@ -320,6 +340,9 @@ class IbvsAssistStrategy(BaseStrategy):
                     self._send_controlled_action({})  # ACT 尚無動作時仍送出夾爪和 IBVS 命令
                 with timer.section("telemetry"):
                     self._log_telemetry(obs_processed, action_dict, ctx.runtime)
+                if self._placement_finished():
+                    logger.info("[PLACE] 右手已確認接觸並張開，結束本次放置，準備歸位")
+                    break
                 with timer.section("query"):
                     engine.pump_query(obs_processed)
 
@@ -353,10 +376,17 @@ class IbvsAssistStrategy(BaseStrategy):
             for name in ("ego", "wrist_left", "wrist_right")
         }
 
+    def _placement_finished(self) -> bool:
+        """End a single cycle only after measured gripper opening completes release."""
+        right = self._placements.get("right")
+        return self.config.place_once and right is not None and right.phase == "placed"
+
     def _control_label(self, side: str) -> str:
         if place := getattr(self, "_placements", {}).get(side):
+            if getattr(place, "fixed_place", False):
+                return "FIXED / " + place.phase.upper()
             if place.phase == "carry":
-                return "ACT / CARRY"
+                return "ACT"
             mode = "PINN" if getattr(place, "body_depth_mode", "rgbd") == "pinn" and place.phase == "align" else "IBVS"
             return mode + " / " + ("PLACE XY" if place.phase == "align" else place.phase.upper())
         if side == "left" and getattr(self, "_locked_left", None):
@@ -385,10 +415,10 @@ class IbvsAssistStrategy(BaseStrategy):
             image = np.array(frame, dtype=np.uint8, copy=True)
             if camera == "ego":
                 if tray := getattr(self, "_tray", None):
-                    for arm, target in tray.targets.items():
+                    for index, target in enumerate(tray.slots, 1):
                         x, y = tray.project(target)
                         cv2.drawMarker(image, (x, y), (255, 211, 65), cv2.MARKER_CROSS, 18, 2)
-                        cv2.putText(image, arm[0].upper(), (x+10, y-6), cv2.FONT_HERSHEY_SIMPLEX,
+                        cv2.putText(image, str(index), (x+10, y-6), cv2.FONT_HERSHEY_SIMPLEX,
                                     .5, (255, 211, 65), 2, cv2.LINE_AA)
                 draw_ego_modes(image, self._control_label("left"), self._control_label("right"))
                 annotated[camera] = image
@@ -433,20 +463,10 @@ class IbvsAssistStrategy(BaseStrategy):
                                 0.4, (255, 0, 0), 1, cv2.LINE_AA)
             if trail is None:
                 self._track_trails.pop(side, None)
-            if place := getattr(self, "_placements", {}).get(side):
-                phase = f"{place.phase} {place.reason}"
             live = (phase in ("servo", "close") and servo.camera_range_m is not None
                     and bool(servo.trace) and "camera_range_mm" in servo.trace[-1])
             row = servo.trace[-1] if live and servo.trace else {}
             if row.get("fusion"):
-                mode = row["fusion"]
-                if row.get("range_limited"):
-                    mode += " | WORLD LIMIT"
-                if row.get("depth_rejected"):
-                    mode += " | Z rejected"
-                if row.get("pad_blocked"):
-                    mode += " | PAD"
-                cv2.putText(image, mode, (8, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
                 if "pad_left_px" in row and detection is not None and row["frame"] == detection.frame_id:
                     y = row["pad_row"]
                     for x in (row["pad_left_px"], row["pad_right_px"]):
@@ -462,41 +482,6 @@ class IbvsAssistStrategy(BaseStrategy):
             if samples:
                 x, y = np.median(list(samples.values()), axis=0)
                 cv2.drawMarker(image, (round(x), round(y)), (255, 255, 0), cv2.MARKER_CROSS, 14, 2)
-            wait = ""
-            if row.get("tcp_level"):
-                wait = " | LEVEL TCP"
-            elif row.get("line_realign"):
-                wait = " | REALIGN TCP"
-            elif row.get("wrist_wait"):
-                wait = " | WAIT WRIST"
-            elif row.get("reach_wait"):
-                wait = " | WAIT JOINT"
-            elif row.get("travel_wait"):
-                wait = " | WAIT TCP"
-            if row.get("pitch_nudge_step_deg"):
-                wait = f" | J7 +{row['pitch_nudge_deg']:.2f} deg"
-            if servo is not None and servo.motion_paused:
-                wait = " | WAIT"
-                if row.get("pad_blocked"):
-                    wait += " PAD"
-                elif row.get("cross_wait"):
-                    wait += " PATH"
-                elif row.get("open_wait"):
-                    wait += " OPEN"
-                elif "range_keep_trim" in row:
-                    wait += " D405"
-            elif servo is not None and servo.waiting_for_track:
-                wait = " | WAIT TRACK"
-            cv2.putText(
-                image,
-                f"{camera} | {phase}{wait}",
-                (8, 20),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.5,
-                (255, 255, 255),
-                1,
-                cv2.LINE_AA,
-            )
             if servo is not None and servo.active and servo.pitch_deg is not None:
                 distance = f"{servo.camera_range_m * 1000:.0f}" if live else "--"
                 angles = f"Pitch {servo.pitch_deg:+.2f} deg"
@@ -548,6 +533,7 @@ class IbvsAssistStrategy(BaseStrategy):
             else:
                 want = True
             guard = None
+            reg = getattr(self, "_registrations", {}).get(side)
             capture = "缺少腕部影像" if rgb is None else "等待新影格"
             if rgb is not None and want:
                 try:
@@ -560,9 +546,16 @@ class IbvsAssistStrategy(BaseStrategy):
                         self._last_capture[side] = stamp
                         depth_m = depth.squeeze(-1).astype(np.float32) * self._depth_scale[side]
                         self._detector.submit(cam_name, color, depth_m, captured_at=stamp)
+                        if reg is not None and reg.result is None and not servo.playing_stroke:
+                            self._calibrate_ego(side, servo, obs, reg, color, depth_m, stamp)
                         if servo.playing_stroke:
                             # Do not wait for YOLO inference to issue timed samples.
                             guard = Detection(cam_name, self._tick, stamp, [], depth_m)
+            if reg is not None and reg.result is None:
+                if servo.playing_stroke or servo.phase.value in ("close", "lift"):
+                    self._report_calibration(side, reg, "unlocked", f"抓取前未完成，最後狀態 {reg.status} {reg.detail}")
+                elif want and capture != "已送出 RGB-D":
+                    self._report_calibration(side, reg, "no_frame", capture if rgb is None or "失敗" in capture else "未更新影格")
             result = self._detector.latest(cam_name)
             self._video_detections[side] = result
             if elapsed < self.config.min_policy_time_s:
@@ -577,6 +570,19 @@ class IbvsAssistStrategy(BaseStrategy):
             lifting = servo.phase.value == "lift"
             hold = getattr(self, "_grip_holds", {}).get(side)
             feedback = {}
+            if getattr(servo, "at_endpoint", False) is True:
+                # Position and torque must refer to the same fresh CAN sample.
+                try:
+                    bus = getattr(self._robot, f"{side}_arm").bus
+                    states = bus.sync_read_all_states(require_fresh=True)
+                    angles = np.array([states[name]["position"] for name in ARM_JOINTS], dtype=float)
+                    torque = np.array([states[name]["torque"] for name in ARM_JOINTS], dtype=float)
+                    if not np.isfinite(np.r_[angles, torque]).all():
+                        raise ValueError("invalid endpoint sample")
+                    joints = angles
+                    feedback["arm_torque"] = torque
+                except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+                    feedback["arm_torque"] = np.full(7, np.nan)
             if isinstance(hold, ContactGrip) and (lifting or servo.phase.value == "close"):
                 feedback["grip_feedback"] = self._read_grip(side)
             cmd = servo.update(joints, float(obs[f"{side}_gripper.pos"]), det, dt, age, **feedback)
@@ -626,40 +632,177 @@ class IbvsAssistStrategy(BaseStrategy):
             interpolator.reset()
         return overrides
 
+    def _report_calibration(self, side: str, reg: TrayRegistration, status: str, detail: str) -> None:
+        """Report each cause immediately and throttle repeats independently."""
+        now = time.perf_counter()
+        if now - reg.reported.get(status, -np.inf) >= 1.:
+            logger.info("[EGO] %s 世界座標標定 %s | %s", side, status, detail)
+            reg.reported[status] = now
+
+    def _calibrate_ego(
+        self, side: str, servo, obs: dict, reg: TrayRegistration,
+        color: np.ndarray, depth_m: np.ndarray, stamp: float,
+    ) -> None:
+        age = time.perf_counter() - stamp
+        if self._tray is None:
+            reg.status, reg.detail = "waiting_tray", str(self._tray_info.get("tray_status", "searching"))
+        elif not 0 <= age <= .080:
+            reg.status, reg.detail = "stale", f"腕部影格延遲 {age*1000:.1f} ms，需 ≤80 ms"
+        elif servo.phase.value not in ("idle", "servo"):
+            return
+        else:
+            q = servo.model.deg_to_q([obs[f"{side}_{name}.pos"] for name in ARM_JOINTS])
+            r, p = servo.model.fk(q)
+            tray = self._tray
+            reg.observe(stamp, tray_mask(color), depth_m, servo.intr,
+                        r @ servo.target.r_tcp_cam, p + r @ servo.target.cam_p_tcp,
+                        np.array([tray.intersect(c, 0.) for c in tray.corners]),
+                        tray.basis, tray.up)
+            if reg.result is not None:
+                calibration = reg.result
+                logger.info("[EGO] %s 托盤標定完成，五幀最大偏差 %.2f mm",
+                            side, calibration.spread_m * 1000)
+                path = os.path.join(self._run_dir(), f"{side}_ego_to_world.json")
+                with open(path, "w", encoding="utf-8") as out:
+                    json.dump(dict(rotation=calibration.rotation.tolist(),
+                                   translation_m=calibration.translation.tolist(),
+                                   spread_m=calibration.spread_m), out, indent=2)
+        self._tray_info[f"{side}_calibration"] = reg.status
+        if reg.result is None:
+            self._report_calibration(side, reg, reg.status, reg.detail)
+
+    def _start_tray_search(self) -> None:
+        self._tray_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tray")
+        self._tray_job: Future[tuple[Tray | None, dict]] | None = None
+        self._tray_candidate: Tray | None = None
+        self._tray_hits = 0
+        self._tray_stamp = -1.
+        self._tray_info = {"tray_status": "searching"}
+        self._tray_log_time = -np.inf
+
+    def _fit_tray(self, rgb: np.ndarray, depth: np.ndarray) -> tuple[Tray | None, dict]:
+        info = {}
+        tray = Tray.locate(rgb, depth, self._ego_intr, diagnostics=info)
+        return tray, info
+
+    def _search_tray(self, rgb: np.ndarray | None, depth: np.ndarray | None, stamp: float,
+                     read_error: str) -> None:
+        """Consume only completed fits and submit at most one fresh frame at a time."""
+        now = time.perf_counter()
+        if self._tray_job is not None and self._tray_job.done():
+            try:
+                candidate, info = self._tray_job.result()
+            except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
+                candidate, info = None, {"tray_status": "fit_error", "tray_error": str(exc)}
+            self._tray_job = None
+            if now - self._tray_stamp > .12:
+                candidate, info = None, {"tray_status": "stale_fit"}
+            if candidate is None:
+                self._tray_hits = 0
+            else:
+                previous = self._tray_candidate
+                if previous is not None:
+                    drift = max(np.linalg.norm(candidate.targets[k] - previous.targets[k])
+                                for k in candidate.targets)
+                    info["tray_drift_mm"] = round(float(drift * 1000), 2)
+                    if drift >= .008:
+                        self._tray_hits = 0
+                        info["tray_status"] = "unstable"
+                self._tray_hits += 1
+            self._tray_candidate = candidate
+            self._tray_info = info
+        if read_error:
+            self._tray_hits = 0
+            self._tray_candidate = None
+            self._tray_info = {"tray_status": read_error}
+        elif self._tray_hits >= 5:
+            self._tray = self._tray_candidate
+            self._tray_info["tray_status"] = "locked"
+            logger.info("[EGO] 托盤平面已鎖定")
+        elif self._tray_job is None and stamp > self._tray_stamp:
+            self._tray_stamp = stamp
+            self._tray_job = self._tray_worker.submit(self._fit_tray, rgb.copy(), depth)
+        if self._tray is None and now - self._tray_log_time >= 1.:
+            logger.info("[EGO] 托盤定位 %d/5 %s", self._tray_hits, self._tray_info)
+            self._tray_log_time = now
+
+    def _count_bottles(self, rgb: np.ndarray | None, stamp: float) -> None:
+        """Freeze a pre-grasp count from distinct EGO detector frames."""
+        if self._bottle_count or self._placements or self._detector is None:
+            return
+        if any(servo.phase.value in ("close", "lift", "done") for servo in self._servos.values()):
+            return
+        if rgb is not None and stamp > self._count_stamp:
+            self._detector.submit("ego", rgb, None, captured_at=stamp)
+            self._count_stamp = stamp
+        result = self._detector.latest("ego")
+        if result is None or result.frame_id <= self._count_frame:
+            return
+        self._count_frame = result.frame_id
+        count = sum(box.label == 0 and box.score >= .35 and box.size[1] >= 40 for box in result.boxes)
+        self._count_history.append(count)
+        if count and self._count_history.count(count) >= 5:
+            self._bottle_count = count
+            logger.info("[EGO] 抓取前確認 %d 瓶", count)
+
     def _update_placement(self, obs: dict, dt: float, overrides: dict[str, float]) -> None:
         """Acquire the empty tray early and use fresh motor states only after lift."""
+        fixed = getattr(self.config, "place_once", False)
         for side, servo in self._servos.items():
             if side not in self._placements and servo.phase.value == "done":
+                reg = getattr(self, "_registrations", {}).get(side)
+                if reg is not None and reg.result is None:
+                    logger.warning("[EGO] %s 獨立標定未完成 (%s)，沿用視覺定位", side, reg.status)
                 width = servo._stroke.width_mm if servo._stroke else 60.
                 self._placements[side] = Placement(side, servo.model, servo._lift_start[2],
                                                     width / 2000, time.perf_counter(),
-                                                    grip_target=servo._grip_cmd,
+                                                    grip_target=servo._grip_cmd, fixed_place=fixed,
+                                                    grasp_offset_tcp=getattr(servo, "grasp_offset_tcp", None),
+                                                    calibration=reg.result if reg is not None else None,
                                                     hold=getattr(self, "_grip_holds", {}).get(side),
                                                     pinn=servo.pinn, pinn_shadow=servo.cfg.pinn_shadow)
-        if self._tray is not None and not self._placements:
-            return
-        rgb, depth, stamp = None, None, -1.
-        try:
-            rgb, raw, stamp = self._ego.read_latest_rgbd(max_age_ms=120)
-        except (TimeoutError, RuntimeError):
-            pass
+        if fixed:
+            if not self._placements:
+                return
+            rgb, depth, stamp = None, None, -1.
+            detection, read_error, use_masks = None, "", False
         else:
-            depth = raw.reshape(rgb.shape[:2]).astype(np.float32) * self._ego_scale
-            if self._tray is None and stamp > self._tray_stamp:
-                self._tray_stamp = stamp
-                tray = Tray.locate(rgb, depth, self._ego_intr)
-                if tray is None:
-                    self._tray_hits = 0
+            if self._tray is not None and not self._placements and self._tray.slots:
+                return
+            rgb, depth, stamp = None, None, -1.
+            read_error = ""
+            try:
+                rgb, raw, stamp = self._ego.read_latest_rgbd(max_age_ms=120)
+            except TimeoutError:
+                read_error = "stale_rgbd"
+            except (RuntimeError, OSError):
+                read_error = "rgbd_unavailable"
+            else:
+                if rgb is None or raw is None or raw.shape not in (rgb.shape[:2], (*rgb.shape[:2], 1)):
+                    read_error = "rgbd_shape"
+                elif not 0 <= time.perf_counter() - stamp <= .12:
+                    read_error = "stale_rgbd"
                 else:
-                    previous = self._tray_candidate
-                    stable = previous and all(np.linalg.norm(tray.targets[k]-previous.targets[k]) < .008
-                                              for k in tray.targets)
-                    self._tray_hits = self._tray_hits + 1 if stable else 1
-                    self._tray_candidate = tray
-                    if self._tray_hits >= 5:
-                        self._tray = tray
-                        logger.info("[IBVS] 托盤左右放置點已鎖定 %s",
-                                    {k: tray.project(v) for k, v in tray.targets.items()})
+                    depth = raw.reshape(rgb.shape[:2]).astype(np.float32) * self._ego_scale
+            if read_error:
+                rgb, depth, stamp = None, None, -1.
+            if self._tray is None:
+                self._search_tray(rgb, depth, stamp, read_error)
+            if hasattr(self, "_bottle_count"):
+                self._count_bottles(rgb, stamp)
+                if self._tray is not None and self._bottle_count and not self._tray.slots:
+                    self._tray.plan_slots(self._bottle_count)
+                    pixels = [self._tray.project(v) for v in self._tray.slots]
+                    self._tray_info.update(bottle_count=self._bottle_count, slot_pixels=str(pixels))
+                    logger.info("[EGO] %d 瓶，放置點 %s", self._bottle_count, pixels)
+            use_masks = getattr(self.config, "detector", "") == "yoloe"
+            detection = None
+            if use_masks and any(side != "right" and p.phase in ("carry", "align")
+                                 for side, p in self._placements.items()):
+                if rgb is not None and stamp > self._count_stamp:
+                    self._detector.submit("ego", rgb, depth, captured_at=stamp)
+                    self._count_stamp = stamp
+                detection = self._detector.latest("ego")
         for side, place in self._placements.items():
             if place.phase == "placed":
                 overrides.update(place.command())
@@ -688,15 +831,29 @@ class IbvsAssistStrategy(BaseStrategy):
                     place.grip = place.hold.command(np.nan, np.nan, dt)
                 overrides.update(place.pause("MOTOR"))
                 continue
+            count = None if fixed else getattr(self, "_bottle_count", None)
+            unavailable = count == 0 or (count == 1 and side != next(iter(self._placements)))
             overrides.update(place.update(time.perf_counter(), dt*self.config.ibvs_speed_scale,
-                                           q, grip, load, self._tray, rgb, depth, stamp, last,
-                                           grip_torque=grip_nm))
-            place.trace[-1].update(reason=place.reason, grip_cmd_deg=place.grip, grip_nm=grip_nm,
+                                           q, grip, load, None if unavailable else self._tray, rgb, depth, stamp, last,
+                                           grip_torque=grip_nm, use_masks=use_masks and side != "right",
+                                           use_tip=not fixed and side == "right", detection=detection))
+            if unavailable and not place.carry_blocked:
+                overrides.update(place.pause("EGO COUNT" if count == 0 else "TRAY OCCUPIED"))
+            place.trace[-1].update({} if fixed else self._tray_info, tray_hits=0 if fixed else self._tray_hits, ego_error=read_error,
+                                   reason=place.reason, grip_cmd_deg=place.grip, grip_nm=grip_nm,
                                    grip_temp_mos=gripper.get("temp_mos"), grip_temp_rotor=gripper.get("temp_rotor"),
                                    **{f"j{i}_nm": round(float(v),4) for i,v in enumerate(torque,1)})
             if previous_phase != place.phase:
-                logger.info("[IBVS] %s 放置 %s -> %s %s", side, previous_phase, place.phase,
-                            "瓶心連續三幀位於托盤上方" if previous_phase == "carry" else place.reason)
+                detail = place.reason
+                if previous_phase == "carry":
+                    target = "接近 +1" if place.trace[-1].get("near_slot_one") else "位於托盤上方"
+                    detail = f"瓶心連續三幀{target}，{self._control_label(side)}"
+                elif place.trace[-1].get("release_trigger") == "encoder_35mm":
+                    detail = "編碼器確認下降 35 mm，開始鬆爪"
+                elif place.phase == "release":
+                    detail = f"馬達確認接觸，卸載 {place.contact.drop:.2f} N"
+                logger.info("[IBVS] %s 放置 %s -> %s %s | %s",
+                            side, previous_phase, place.phase, detail, place.status())
 
     def _freeze_others(self, obs: dict, overrides: dict[str, float]) -> bool:
         """freeze_other_arm：有手臂在 IBVS 時，其他手臂保持最後一次命令的姿態（含夾爪）。
@@ -801,10 +958,8 @@ class IbvsAssistStrategy(BaseStrategy):
         if not visible:
             return
         color = (255, 255, 0) if bgr else (0, 255, 255)
-        for ink, width in (((0, 0, 0), 4), (color, 2)):
-            cv2.arrowedLine(image, start, end, ink, width, cv2.LINE_AA, tipLength=0.1)
-            origin = (max(1, min(w - 55, end[0] + 7)), max(33, min(h - 4, end[1] + 5 if end[1] > 30 else 45)))
-            cv2.putText(image, "World Z", origin, cv2.FONT_HERSHEY_SIMPLEX, 0.38, ink, width - 1, cv2.LINE_AA)
+        cv2.line(image, start, end, (0, 0, 0), 2, cv2.LINE_AA)
+        cv2.line(image, start, end, color, 1, cv2.LINE_AA)
 
     @staticmethod
     def _draw_red_point(img: np.ndarray, u: float, v: float, label: str) -> None:
@@ -839,6 +994,8 @@ class IbvsAssistStrategy(BaseStrategy):
         logger.info("[IBVS] 接手紀錄已存：%s（%d 筆偵測）", path, len(servo.trace))
 
     def teardown(self, ctx: RolloutContext) -> None:
+        if hasattr(self, "_tray_worker"):
+            self._tray_worker.shutdown(wait=True, cancel_futures=True)
         if hasattr(self, "_orig_send"):
             ctx.hardware.robot_wrapper.send_action = self._orig_send
             robot = ctx.hardware.robot_wrapper.inner

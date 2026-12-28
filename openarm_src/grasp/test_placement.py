@@ -1,6 +1,7 @@
 """Offline RGB-D, motor feedback and contact tests. No hardware."""
 
 import os
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -8,6 +9,10 @@ import cv2
 import numpy as np
 import pytest
 
+from openarm_src.grasp.detector import Box, Detection
+from openarm_src.grasp.ego_calibration import EgoCalibration, TrayRegistration
+from openarm_src.grasp.ego_tip import RightTip, left_tip
+from openarm_src.grasp.ibvs_assist import IbvsAssistStrategy
 from openarm_src.grasp.kinematics import ArmModel
 from openarm_src.grasp.pinn import Stable13
 from openarm_src.grasp.placement import Contact, ContactGrip, GripHold, Placement, Tray, motor_load
@@ -35,6 +40,38 @@ def test_targets_and_visibility() -> None:
     assert tray.project(tray.targets["left"])[0] < 240 < tray.project(tray.targets["right"])[0]
     for side in ("left", "right"):
         assert tray.body_error(side, rgb, depth, 0.03, 0.06) is None
+
+
+def test_003804_background_search_retries_and_counts_distinct_frames() -> None:
+    rgb, depth, tray = scene()
+    strategy = IbvsAssistStrategy.__new__(IbvsAssistStrategy)
+    strategy._ego_intr = tray.intr
+    strategy._tray = None
+    strategy._start_tray_search()
+    try:
+        def process(frame: np.ndarray, z: np.ndarray) -> None:
+            stamp = time.perf_counter()
+            strategy._search_tray(frame, z, stamp, "")
+            strategy._tray_job.result(timeout=2)
+            strategy._search_tray(frame, z, stamp, "")
+            assert strategy._tray_job is None
+
+        process(rgb, depth)
+        assert strategy._tray_hits == 1
+        process(rgb, np.zeros_like(depth))
+        assert strategy._tray_hits == 0 and strategy._tray_info["tray_status"] == "depth_coverage"
+        process(np.zeros_like(rgb), depth)
+        assert strategy._tray_info["tray_status"] == "no_corners"
+        # Partial occlusion must not skew the plane of the remaining tray.
+        contaminated = depth.copy()
+        contaminated[326:368, 210:258] -= .085
+        for count in range(1, 6):
+            process(rgb, contaminated)
+            assert strategy._tray_hits == count
+            assert (strategy._tray is not None) == (count == 5)
+        np.testing.assert_allclose(strategy._tray.targets["right"], tray.targets["right"], atol=.001)
+    finally:
+        strategy._tray_worker.shutdown()
 
 
 def body_scene(
@@ -87,28 +124,77 @@ def test_release_requires_stall_and_unloading_near_tray(case: str) -> None:
 
 
 @pytest.mark.skipif(not os.environ.get("OPENARM_URDF"), reason="requires arm model")
-@pytest.mark.parametrize("side", ["left", "right"])
-def test_place_with_urdf_and_simulated_contact(side: str) -> None:
+@pytest.mark.parametrize("side,use_pinn,loaded,registered", [
+    ("left", False, False, False), ("right", False, False, False), ("right", True, False, False),
+    ("right", True, True, False), ("right", True, True, True), ("right", True, True, "biased"),
+    ("right", True, True, "occluded"),
+    ("right", True, True, "tip_only"), ("right", True, True, "tip_bias"),
+])
+def test_place_with_urdf_and_simulated_contact(
+    side: str, use_pinn: bool, loaded: bool, registered: bool | str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Simulate the measured TCP stopping on a surface with motor unloading."""
     pytest.importorskip("pinocchio")
     rgb, depth, tray = scene()
+    if use_pinn:
+        depth *= .72
+        tray = Tray.locate(rgb, depth, tray.intr)
+        assert tray is not None
     model = ArmModel(side)
     sign = 1 if side == "right" else -1
     q = model.deg_to_q(np.array([-35 * sign, 0.0, 0.0, 100.0, 0.0, 0.0, 25 * sign]))
     r, start = model.fk(q)
     assert r[2, 0] > 0.99
     floor = start[2] - 0.06
-    grip = -40.0
-    hold = GripHold()
-    for _ in range(7):
-        hold.sample(grip, 3.0)
-    hold.latch(0.0)
-    place = Placement(side, model, floor - tray.surface_offset, 0.03, 0.0, hold=hold)
+    bias = np.zeros(7)
+    if loaded:
+        bias = model.deg_to_q(np.array([.915, .509, .522, 2.065, .634, .268, 4.67]))
+        grip, effort = -36.88, 1.5
+        hold = ContactGrip(25.)
+        for _ in range(4):
+            hold.close(-38.5, -40.03, .603, 1/30)
+        hold.request = -33.38
+        hold.begin_lift(grip)
+    else:
+        grip, effort = -40., 3.
+        hold = GripHold()
+        for _ in range(7):
+            hold.sample(grip, effort)
+        hold.latch(0.0)
+    place = Placement(side, model, floor - tray.surface_offset, 0.03, 0.0, hold=hold,
+                      pinn=Stable13(124) if use_pinn else None, pinn_shadow=False,
+                      grasp_offset_tcp=r.T @ [.002, -.001, 0.] if loaded else None)
+    if loaded:
+        tray.plan_slots(1)
+    tip_only = registered in ("tip_only", "tip_bias")
+    if registered and registered != "tip_only":
+        rotation = np.vstack((tray.basis, tray.up))
+        target = start + np.array([.012, .008, -.06])
+        place.calibration = EgoCalibration(rotation, target - rotation @ tray.targets[side], .002)
+        if registered in ("tip_bias", "occluded"):
+            target = start + np.array([.012, .068, -.06])
+            place.calibration = EgoCalibration(rotation, target - rotation @ tray.targets[side], .002)
+        elif registered == "biased":
+            place.calibration = EgoCalibration(rotation, target + [.035, 0., 0.] - rotation @ tray.targets[side], .002)
+        else:
+            monkeypatch.setattr(Tray, "_fit_body", staticmethod(lambda *args: []))
     phases = set()
+    if use_pinn:
+        # ACT can move in XY while the tray worker is still searching.
+        cmd = place.update(0., 1 / 30, q, grip, 4., None, None, None, -1., q + bias, grip_torque=effort)
+        target = q + model.tcp_translation_to_dq(q, r.T @ [.004, 0., -.01])
+        cmd.update({f"{side}_joint_{j}.pos": v for j, v in enumerate(model.q_to_deg(target), 1)})
+        place.check_transport(cmd)
+        assert not place.carry_blocked and place.phase == "carry"
+        q = place.q_cmd - bias
+        assert abs(model.fk(q)[1][2] - start[2]) < .0002
     for i in range(500):
         r, pos = model.fk(q)
         gap = pos[2] - floor
-        error = np.array([0.012, -0.018 * sign]) - (pos - start)[:2]
+        offset = [.010, .009] if use_pinn else [.012, -.018 * sign]
+        if registered == "occluded" or tip_only:
+            offset = [.010, .069]
+        error = np.array(offset) - (pos - start)[:2]
         image, zmap = (
             (rgb, depth) if place.phase == "lower" else body_scene(rgb, depth, tray, side, gap, error)
         )
@@ -119,37 +205,97 @@ def test_place_with_urdf_and_simulated_contact(side: str) -> None:
         tau += (r @ model.jacobian_local(q)[:3])[2] * (1.0 if supported else 4.0)
         load = motor_load(model, q, tau)
         now = i / 30.0
-        cmd = place.update(now, 1 / 30, q, grip, load, tray, image, zmap, now, q, grip_torque=3.0)
+        detection = masked_frame(image, zmap, now) if loaded else None
+        if registered == "biased" and i == 6:
+            detection.depth_m = np.zeros_like(zmap)
+        if tip_only or (registered == "occluded" and place.phase == "align"):
+            detection = None
+            image, zmap = rgb.copy(), depth.copy()
+            if i >= 115 and not tip_only:
+                # Only a cap and a sliver of blue shoulder remain visible.
+                cap = tray.slots[0] - tray.basis.T @ error + (.215+gap)*tray.up
+                u, v = tray.project(cap)
+                image[v-10:v+45, u-26:u+26] = 30
+                image[v-4:v+12, u-12:u+12] = 240
+                image[v+12:v+30, u-16:u+16] = [10, 100, 180]
+                zmap[v-4:v+12, u-12:u+12] = cap[2]
+        if tip_only and i != 3:
+            displacement = [.046, -.053] if registered == "tip_bias" else [.058, -.060]
+            tip = tray.slots[0] - tray.basis.T @ (error + displacement) + (.120+gap)*tray.up
+            u, v = tray.project(tip)
+            image[v-2:v+6, u-2:u+8] = 80
+            zmap[v-2:v+6, u-2:u+8] = tip[2]
+            monkeypatch.setattr("openarm_src.grasp.ego_tip.left_tip", lambda *args, pixel=(u, v): np.array(pixel))
+        cmd = place.update(now, 1 / 30, q, grip, load, tray, image, zmap, now, q + bias,
+                           grip_torque=effort, use_masks=loaded and not tip_only, use_tip=tip_only, detection=detection)
         phases.add(place.phase)
         if place.phase == "carry":
+            if tip_only:
+                act = q + model.tcp_translation_to_dq(q, r.T @ [0., .005, 0.])
+                cmd.update({f"{side}_joint_{j}.pos": v for j, v in enumerate(model.q_to_deg(act), 1)})
             place.check_transport(cmd)
-        if i < 3:
-            assert place.phase == ("align" if i == 2 else "carry"), (place.reason, place.trace[-1])
+        handoff_frame = 7 if registered == "biased" else (4 if loaded and not registered else 2)
+        if not tip_only and i <= handoff_frame:
+            assert place.phase == ("align" if i == handoff_frame else "carry"), (place.reason, place.trace[-1])
         if not supported:
-            assert -2 <= cmd[f"{side}_gripper.pos"] <= 0.0
-            q = place.q_cmd.copy()
+            if loaded:
+                assert cmd[f"{side}_gripper.pos"] == -33.38
+            else:
+                assert -2 <= cmd[f"{side}_gripper.pos"] <= 0.0
+            q = place.q_cmd - bias
         else:
             assert np.linalg.norm(error) < 0.012
             grip = min(grip, cmd[f"{side}_gripper.pos"])
         if place.phase == "placed":
             break
     assert phases == {"carry", "align", "lower", "release", "placed"}, (place.reason, place.trace[-1])
+    if use_pinn:
+        assert any(row.get("body_depth_mode") == "pinn" and row["phase"] == "align" for row in place.trace)
+    if tip_only:
+        handoff = next(row for row in place.trace if row.get("handoff"))
+        assert handoff["xy_source"] == "tip+tcp" and handoff["above_samples"] == 3
+        assert handoff["tip_source"] == ("estimated" if registered == "tip_only" else "registered")
+        assert all("mask_frame" not in row and "cap_candidates" not in row for row in place.trace)
+        if registered == "tip_bias":
+            np.testing.assert_allclose([handoff["tip_dx_mm"], handoff["tip_dy_mm"]], [46., -53.], atol=4)
+    if registered == "occluded":
+        rows = [row for row in place.trace if row["phase"] == "align"]
+        assert sum(row.get("xy_source") == "locked_tcp" for row in rows) >= 100
+        assert any(row.get("aligned_samples") == 0 and row.get("slot_distance_mm", 100) < 8
+                   and row.get("encoder_only") for row in rows)
+        assert all(row["xy_source"] == "white_cap+tcp" for row in rows[-5:])
+        assert len({(row["slot_world_x_mm"], row["slot_world_y_mm"]) for row in rows}) == 1
+    contact = next(i for i, row in enumerate(place.trace) if row.get("contact"))
+    assert place.trace[contact]["phase"] == "lower"
+    assert place.trace[contact + 1]["phase"] == "release"
+    assert np.linalg.norm(pos[:2] - place.anchor[:2]) < .001
 
 
 @pytest.mark.skipif(not os.environ.get("OPENARM_URDF"), reason="requires arm model")
-def test_transport_cannot_tip_or_release_and_missing_depth_stops_motion() -> None:
-    """Excessive tilt or stale vision must not transfer control to placement."""
+def test_003804_unlocked_tray_allows_only_horizontal_transport() -> None:
     pytest.importorskip("pinocchio")
     model = ArmModel("right")
     q = model.deg_to_q(np.array([-35.0, 0.0, 0.0, 100.0, 0.0, 0.0, 25.0]))
-    _, pos = model.fk(q)
+    r, pos = model.fk(q)
     place = Placement("right", model, pos[2] - 0.10, 0.03, 0.0)
     place.q_cmd = q.copy()
     cmd = {"right_joint_7.pos": 5.0, "right_gripper.pos": 0.0}
     place.check_transport(cmd)
     assert place.phase == "carry" and cmd["right_joint_7.pos"] == pytest.approx(25.0)
-    assert place.update(0.2, 1 / 30, q, -40.0, 3.0, None, None, None, 0.2, q) == cmd
-    assert place.reason == "EGO" and cmd["right_gripper.pos"] == 0.0
+    for i in range(20):
+        cmd = place.update(.2 + i/30, 1/30, q, -40., 3., None, None, None, -1., q)
+        assert place.phase == "carry" and not place.carry_blocked
+        target = q + model.tcp_translation_to_dq(q, r.T @ [0., .008, -.01])
+        cmd.update({f"right_joint_{j}.pos": v for j, v in enumerate(model.q_to_deg(target), 1)})
+        cmd["right_gripper.pos"] = -60.
+        place.check_transport(cmd)
+        assert place.reason == "TRAY SEARCH" and cmd["right_gripper.pos"] == 0.
+        q = place.q_cmd.copy()
+        assert abs(model.fk(q)[1][2] - pos[2]) < .0002
+    assert model.fk(q)[1][1] > pos[1] + .004
+    place.phase = "align"
+    place.update(1., 1/30, q, -40., 3., None, None, None, -1., q)
+    assert place.reason == "TRAY UNLOCKED" and place.carry_blocked
 
 
 def test_tilt_recovery_lifts_vertically_before_leveling_near_tray() -> None:
@@ -177,7 +323,7 @@ def test_tilt_recovery_lifts_vertically_before_leveling_near_tray() -> None:
     q[1] = 0.225
     tray = SimpleNamespace(
         surface_offset=0.,
-        visible=lambda rgb, depth: True,
+        visible=lambda rgb, depth, diagnostics: True,
         body_error=lambda *args, **kwargs: None,
     )
     place = Placement("right", model, 0.2, 0.03, 0.)
@@ -338,3 +484,513 @@ def test_221412_grip_ramp_stops_at_compression_limit() -> None:
     assert not hold.ready and hold.reason == "GRIP TRAVEL"
     assert hold.command(-41.1, .15, 1 / 30) <= cmd
     assert hold.slipping
+
+
+@pytest.mark.skipif(not os.environ.get("OPENARM_URDF"), reason="requires arm model")
+def test_225902_pose_recovers_before_tray_handoff() -> None:
+    pytest.importorskip("pinocchio")
+    model = ArmModel("right")
+    rgb, depth, tray = scene()
+    q = model.deg_to_q(np.array([-35., 0., 0., 100., 0., 0., 25.]))
+    _, pos = model.fk(q)
+    place = Placement("right", model, pos[2] - .06 - tray.surface_offset, .03, 0.)
+    last = q.copy()
+    last[0] += np.deg2rad(6.)
+    image, zmap = body_scene(rgb, depth, tray, "right", .06, np.zeros(2))
+    place.update(0., 1/30, q, -36., 4., tray, image, zmap, 0., last)
+    assert place.reason == "POSE FOLLOW" and place.trace[-1]["pose_follow_trim"] == 1
+    assert abs(place.trace[-1]["joint1_lag_deg"]) == 6.
+    assert "TCP 傾角" in place.status() and all(f"J{i}=" in place.status() for i in range(1, 8))
+    np.testing.assert_allclose(place.q_cmd[1:], last[1:])
+    assert np.degrees(last[0] - place.q_cmd[0]) == pytest.approx(.2)
+    for i in range(1, 4):
+        place.update(i/30, 1/30, q, -36., 4., tray, image, zmap, i/30, q)
+    assert place.phase == "align"
+
+
+@pytest.mark.skipif(not os.environ.get("OPENARM_URDF"), reason="requires arm model")
+def test_225902_tilt_corrected_without_act_transport() -> None:
+    pytest.importorskip("pinocchio")
+    model = ArmModel("right")
+    rgb, depth, tray = scene()
+    q = model.deg_to_q(np.array([-35., 0., 0., 100., 0., 0., 33.]))
+    _, pos = model.fk(q)
+    place = Placement("right", model, pos[2] - .06 - tray.surface_offset, .03, 0.)
+    for i in range(50):
+        place.update(i/30, 1/30, q, -36., 4., tray, rgb, depth, i/30, q)
+        if i == 0:
+            assert place.reason == "POSE LEVEL" and place.carry_blocked
+        q = place.q_cmd.copy()
+        if not place.carry_blocked:
+            break
+    assert place.trace[-1]["tcp_tilt_deg"] <= 5.
+    assert place.phase == "carry" and not place.above_samples
+
+
+def test_225902_partial_cylinder_with_background_depth() -> None:
+    rgb, depth, tray = scene()
+    error = np.array([.008, -.012])
+    image, zmap = body_scene(rgb, depth, tray, "right", .04, error)
+    # Blue label seen through a gripper, with foreground depth on only a minority of pixels.
+    y, x = np.where(image[:, :, 2] == 180)
+    rng = np.random.default_rng(225902)
+    bad = rng.random(len(x)) < .62
+    zmap[y[bad], x[bad]] -= rng.uniform(.06, .13, bad.sum())
+    diag = {}
+    result = tray.body_error("right", image, zmap, .03, .04, diagnostics=diag)
+    assert result is not None, diag
+    assert diag["body_method"] == "circle_pairs"
+    np.testing.assert_allclose(result, error, atol=.005)
+
+
+@pytest.mark.skipif(not os.environ.get("OPENARM_URDF"), reason="requires arm model")
+def test_004706_low_clearance_high_tilt_recovers_before_transport() -> None:
+    pytest.importorskip("pinocchio")
+    model = ArmModel("right")
+    rgb, depth, tray = scene()
+    q = model.deg_to_q(np.array([-35., 0., 0., 100., 0., 0., 36.2]))
+    r, start = model.fk(q)
+    floor = start[2] - .02783
+    place = Placement("right", model, floor - tray.surface_offset, .03, 0.)
+    # A stale high target must not keep the vertical retreat at zero.
+    place.q_cmd = q + model.tcp_translation_to_dq(q, r.T @ [0., 0., .011])
+    for i in range(150):
+        now = i / 30
+        cmd = place.update(now, 1/30, q, -36.84, 4., tray, rgb, depth, now, q)
+        row = place.trace[-1]
+        if not place.carry_blocked:
+            break
+        cmd["right_joint_1.pos"] = 0.
+        place.check_transport(cmd)
+        q = place.q_cmd.copy()
+        rot, pos = model.fk(q)
+        assert np.linalg.norm((pos - start)[:2]) < .001
+        if row.get("pose_recovery") == "raise":
+            assert pos[2] > floor + row["gap_mm"] / 1000 - .00001
+            np.testing.assert_allclose(rot, r, atol=.001)
+        else:
+            assert row["pose_recovery"] == "level" and row["gap_mm"] >= 35.
+    assert place.trace[0]["tcp_tilt_deg"] > 10.
+    assert place.trace[0]["pose_recovery"] == "raise"
+    assert any(x.get("pose_recovery") == "level" for x in place.trace)
+    assert not place.carry_blocked and place.phase == "carry"
+    assert row["tcp_tilt_deg"] <= 5. and row["gap_mm"] >= 35.
+    assert place.carry_z >= floor + .037
+
+
+def test_004706_recover_loaded_aperture_but_never_chase_lost_contact() -> None:
+    hold = ContactGrip(25.)
+    for _ in range(4):
+        hold.close(-38., -39.68, .7, 1/30)
+    hold.request = -33.324
+    hold.begin_lift(-36.84)
+    for pos, torque, step in [(-36.42, 1.331, .20), (-36.23, 1.267, .20), (-35.92, 1.121, .31)]:
+        previous = hold.request
+        cmd = hold.command(pos, torque, 1/30)
+        assert not hold.ready and hold.reason == "GRIP RECOVER"
+        assert cmd - previous == pytest.approx(step)
+        assert cmd <= min(hold.target_deg, pos + np.degrees(1.875 / hold.kp))
+        assert cmd <= hold.target_deg
+    assert hold.command(-35.92, 1.51, 1/30) == cmd and hold.ready
+    assert hold.command(-35., .70, 1/30) == cmd and not hold.ready
+    assert hold.command(-33.45, .085, 1/30) == cmd and hold.slipping
+
+
+@pytest.mark.skipif(not os.environ.get("OPENARM_URDF"), reason="requires arm model")
+@pytest.mark.parametrize("tilt", [-5.19, 5.19, -14.38])
+def test_005754_loaded_handoff_levels_without_dropping_j7_support(tilt: float) -> None:
+    pytest.importorskip("pinocchio")
+    model = ArmModel("right")
+    rgb, depth, tray = scene()
+    q = model.deg_to_q(np.array([-35., 0., 0., 100., 0., 0., 25. + tilt]))
+    bias = model.deg_to_q(np.array([.915, .509, .522, 2.065, .634, .268, 4.67]))
+    last = q + bias
+    floor = model.fk(q)[1][2] - .03969
+    place = Placement("right", model, floor - tray.surface_offset, .03, 0.)
+    for i in range(180):
+        now = i / 30
+        place.update(now, 1/30, q, -36.88, 4., tray, rgb, depth, now, last)
+        row = place.trace[-1]
+        assert np.max(abs(np.degrees(place.q_cmd - last))) <= .40001
+        if not place.carry_blocked:
+            break
+        assert row["pose_recovery"] == "level", row
+        assert row["predicted_tilt_deg"] < row["tcp_tilt_deg"]
+        last = place.q_cmd.copy()
+        q = last - bias
+    assert place.trace[0]["handoff_j7_bias_deg"] == 4.67
+    assert not place.carry_blocked and row["tcp_tilt_deg"] <= 5.
+    assert row["gap_mm"] >= 35.
+    if tilt < 0:
+        assert any(r.get("j7_limited") for r in place.trace)
+
+
+def test_005754_grip_compensates_compression_only_with_contact() -> None:
+    hold = ContactGrip(25.)
+    for _ in range(4):
+        hold.close(-38.5, -40.03, .603, 1/30)
+    hold.request = -33.205
+    hold.begin_lift(-36.88)
+    first = hold.command(-36.64, 1.419, 1/30)
+    second = hold.command(-36.14, 1.179, 1/30)
+    assert .3 < second - first <= .50001
+    assert not hold.ready and hold.reason == "GRIP RECOVER"
+    assert second <= -36.14 + np.degrees(1.875/25.)
+    assert hold.command(-36.14, 1.50, 1/30) == second and hold.ready
+    trimmed = hold.command(-36.14, 1.65, 1/30)
+    assert trimmed < second
+    assert hold.command(-33.82, .354, 1/30) == trimmed and not hold.ready
+
+
+@pytest.mark.skipif(not os.environ.get("OPENARM_URDF"), reason="requires arm model")
+@pytest.mark.parametrize("stalled", [False, True])
+def test_010547_clearance_recovers_once_with_stale_height_bias(stalled: bool) -> None:
+    pytest.importorskip("pinocchio")
+    model = ArmModel("right")
+    rgb, depth, tray = scene()
+    q = model.deg_to_q(np.array([-35., 0., 0., 100., 0., 0., 25.]))
+    r, pos = model.fk(q)
+    floor = pos[2] - .03486
+    place = Placement("right", model, floor - tray.surface_offset, .03, 0.)
+    place.carry_z = floor + .03929
+    bias = model.tcp_translation_to_dq(q, r.T @ [0., 0., .007])
+    last = q + bias
+    for i in range(48):
+        place.update(i/30, 1/30, q, -36., 4., tray, rgb, depth, i/30, last)
+        if not place.carry_blocked:
+            break
+        last = place.q_cmd.copy()
+        if not stalled:
+            q = last - bias
+    assert place.trace[0]["z_lead_mm"] > 5.
+    assert place.trace[0]["raise_mm"] > .30
+    assert sum(row.get("raise_referenced", 0) for row in place.trace) == 1
+    if stalled:
+        assert place.carry_blocked
+        assert place.trace[-1]["z_lead_mm"] <= 5.01
+        assert place.trace[-1]["raise_mm"] == 0.
+    else:
+        assert place.trace[-1]["gap_mm"] >= 37.
+        assert not place.carry_blocked
+
+
+@pytest.mark.skipif(not os.environ.get("OPENARM_URDF"), reason="requires arm model")
+def test_010547_no_arc_registration_and_fresh_label_required(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("pinocchio")
+    model = ArmModel("right")
+    rgb, depth, tray = scene()
+    q = model.deg_to_q(np.array([-35., 0., 0., 100., 0., 0., 25.]))
+    r, pos = model.fk(q)
+    offset = np.array([.002, -.001, 0.])
+    place = Placement("right", model, pos[2] - tray.surface_offset - .04, .03, 0.,
+                      grasp_offset_tcp=r.T @ offset)
+    monkeypatch.setattr(tray, "_fit_body", lambda *args: [])
+    image, zmap = body_scene(rgb, depth, tray, "right", .04, np.zeros(2))
+    for i in range(3):
+        place.update(i/30, 1/30, q, -36., 4., tray, image, zmap, i/30, q)
+        assert place.trace[-1]["body_method"] == "label_width", place.trace[-1]
+    np.testing.assert_allclose(place.target_world, (pos + offset)[:2], atol=.005)
+    place.update(.1, 1/30, q, -36., 4., tray, rgb, depth, .1, q)
+    assert place.phase == "carry" and place.above_samples == 0
+    for i in range(4, 7):
+        place.update(i/30, 1/30, q, -36., 4., tray, image, zmap, i/30, q)
+        assert place.trace[-1]["xy_source"] == "tcp+label"
+    assert place.phase == "align"
+
+
+def test_011403_tray_registration_without_bottle() -> None:
+    reg = TrayRegistration()
+    intr = Intrinsics(400., 400., 212., 120.)
+    mask = np.zeros((240, 424), dtype=np.uint8)
+    mask[40:201, 92:333] = 255
+    depth = np.full(mask.shape, .4)
+    corners = np.array([[-.12, -.08, .60], [.12, -.08, .60], [-.12, .08, .60], [.12, .08, .60]])
+    basis = np.array([[0., -1., 0.], [-1., 0., 0.]])
+    yaw = np.deg2rad(7.)
+    rot = np.array([[np.cos(yaw), -np.sin(yaw)], [np.sin(yaw), np.cos(yaw)]])
+    camera_r = np.vstack((rot @ basis, [0., 0., -1.]))
+    camera_p = np.array([.24, -.08, .52])
+
+    def sample(t: float, z: np.ndarray, p: np.ndarray) -> None:
+        reg.observe(t, mask, z, intr, camera_r, p, corners, basis, np.array([0., 0., -1.]))
+
+    sample(0., depth * 0, camera_p)
+    assert reg.status == "wrist_depth"
+    sample(.1, depth, camera_p + [.025, 0, 0])
+    for i in range(2, 6):
+        sample(i/10, depth, camera_p)
+        sample(i/10, depth, camera_p)
+    assert reg.result is None and reg.status == "unstable"
+    sample(.6, depth, camera_p)
+    assert reg.result is not None
+    for corner in corners:
+        expected = camera_p + camera_r @ (corner - [0., 0., .20])
+        np.testing.assert_allclose(reg.result.world(corner), expected, atol=.0001)
+
+
+@pytest.mark.skipif(not os.environ.get("OPENARM_URDF"), reason="requires arm model")
+def test_011403_j7_at_limit_allows_six_axis_carry() -> None:
+    model = ArmModel("right")
+    q = model.deg_to_q(np.array([-35., 0., 0., 100., 0., 0., 25.]))
+    r, start = model.fk(q)
+    bias = model.deg_to_q(np.array([0., 0., 0., 0., 0., 0., 5.]))
+    place = Placement("right", model, start[2] - .04, .03, 0.)
+    delta = np.array([.005, .003, 0.])
+    if model.tcp_translation_to_dq(q, r.T @ delta)[6] * bias[6] < 0:
+        delta *= -1
+    for i in range(12):
+        r, pos = model.fk(q)
+        cmd = place.update(i/30, 1/30, q, -36., 4., None, None, None, -1., q+bias)
+        target = q + model.tcp_translation_to_dq(q, r.T @ delta)
+        cmd.update({f"right_joint_{j}.pos": v for j, v in enumerate(model.q_to_deg(target), 1)})
+        place.check_transport(cmd)
+        assert place.trace[-1].get("j7_redistributed") == 1, place.trace[-1]
+        assert not place.carry_blocked, place.reason
+        assert place.q_cmd[6] == pytest.approx(q[6]+bias[6])
+        q = place.q_cmd - bias
+    moved = model.fk(q)[1] - start
+    assert moved @ delta > .004 * np.linalg.norm(delta)
+    assert abs(moved[2]) < .001
+
+
+@pytest.mark.skipif(not os.environ.get("OPENARM_URDF"), reason="requires arm model")
+def test_011403_calibrated_no_arc_needs_current_bottle(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = ArmModel("right")
+    rgb, depth, tray = scene()
+    q = model.deg_to_q(np.array([-35., 0., 0., 100., 0., 0., 25.]))
+    r, pos = model.fk(q)
+    rot = np.vstack((tray.basis, tray.up))
+    offset = np.array([.0018, -.0009, 0.])
+    calibration = EgoCalibration(rot, pos + offset - rot @ tray.targets["right"], .002)
+    place = Placement("right", model, pos[2] - tray.surface_offset - .04, .03, 0.,
+                      grasp_offset_tcp=r.T @ offset, calibration=calibration)
+    monkeypatch.setattr(Tray, "_fit_body", staticmethod(lambda *args: []))
+    image, zmap = body_scene(rgb, depth, tray, "right", .04, np.zeros(2))
+    for i in range(6):
+        current = (rgb, depth) if i == 2 else (image, zmap)
+        place.update(i/30, 1/30, q, -36., 4., tray, *current, i/30, q)
+        row = place.trace[-1]
+        assert row["world_source"] == "tray_calibration"
+        assert row["above_samples"] == [1, 2, 0, 1, 2, 3][i]
+        if i != 2:
+            assert row["xy_source"] == "tcp+label"
+        assert place.phase == ("align" if i == 5 else "carry")
+
+
+def test_ego_count_assigns_one_center_or_equal_cells() -> None:
+    rgb, depth, tray = scene()
+    halves = tray.targets.copy()
+    tray.plan_slots(1)
+    assert len(tray.slots) == 1
+    for side in ("left", "right"):
+        np.testing.assert_allclose(tray.targets[side], (halves["left"] + halves["right"]) / 2)
+        image, zmap = body_scene(rgb, depth, tray, side, .04, np.zeros(2))
+        np.testing.assert_allclose(tray.body_error(side, image, zmap, .03, .04), [0., 0.], atol=.004)
+    tray.plan_slots(2)
+    for side in halves:
+        np.testing.assert_allclose(tray.targets[side], halves[side])
+    tray.plan_slots(3)
+    assert len(tray.slots) == 3
+    np.testing.assert_allclose(tray.slots[1], (halves["left"] + halves["right"]) / 2)
+    tray.plan_slots(40)
+    assert not tray.slot_fits("right", .03)
+
+
+def test_012447_reports_calibration_failures_before_lift(caplog: pytest.LogCaptureFixture) -> None:
+    st = IbvsAssistStrategy.__new__(IbvsAssistStrategy)
+    st._tray_info = {"tray_status": "searching"}
+    st._tray = None
+    reg = TrayRegistration()
+    rgb, depth, tray = scene()
+    with caplog.at_level("INFO", logger="openarm_src.grasp.ibvs_assist"):
+        st._calibrate_ego("right", None, {}, reg, rgb, depth, time.perf_counter())
+        st._tray = tray
+        for _ in range(2):
+            st._calibrate_ego("right", None, {}, reg, rgb, depth, time.perf_counter() - .2)
+    assert "waiting_tray" in caplog.text and "searching" in caplog.text
+    assert caplog.text.count("stale") == 1 and "80 ms" in caplog.text
+
+
+def masked_frame(rgb: np.ndarray, depth: np.ndarray, stamp: float) -> Detection:
+    mask = rgb[..., 2] == 180
+    box = Box(0, 0, 640, 480, .35, mask=mask)
+    return Detection("ego", round(stamp*1000), stamp, [box], depth, depth.shape, rgb)
+
+
+def test_012828_partial_tray_keeps_slot_but_rejects_motion() -> None:
+    rgb, depth, tray = scene()
+    tray.plan_slots(1)
+    slot = tray.slots[0].copy()
+    info = {}
+    assert not tray.visible(np.roll(rgb, 23, axis=1), depth, info)
+    assert info["tray_visibility"] == "moved"
+    for corner in tray.corners:
+        u, v = np.rint(.8*corner + .2*tray.corners.mean(axis=0)).astype(int)
+        cv2.circle(rgb, (u, v), 28, (0, 0, 0), -1)
+    assert tray.visible(rgb, depth, info)
+    assert info["tray_visibility"] == "partial"
+    np.testing.assert_array_equal(tray.slots[0], slot)
+    assert not tray.visible(np.zeros_like(rgb), depth-.08, info)
+    assert info["tray_visibility"] == "occluded"
+
+
+def test_012828_cap_without_arc_ignores_blue_background() -> None:
+    rgb, depth, tray = scene()
+    tray.plan_slots(1)
+    rgb[:] = [10, 100, 179]
+    cap = tray.slots[0] + .24*tray.up
+    u, v = tray.project(cap)
+    rgb[v+12:v+90, u-27:u+28] = [10, 100, 180]
+    rgb[v-4:v+12, u-12:u+12] = 240
+    depth[v-4:v+12, u-12:u+12] = cap[2]
+    depth[v+12:v+90, u-27:u+28] = 0.
+    result = masked_frame(rgb, depth, .01)
+    result.boxes[0].mask[v-4:v+12, u-12:u+12] = True
+    info = {}
+    error = tray.mask_error("right", result, .03, .04, None, None, info)
+    assert info["body_method"] == "mask_cap", info
+    assert np.linalg.norm(error) < .003
+    depth[v-4:v+12, u-12:u+12] = 0.
+    assert tray.mask_error("right", result, .03, .04, None, np.zeros(2), {}) is None
+
+
+def test_012828_near_slot_requires_distinct_frames_and_full_support_to_lower() -> None:
+    pytest.importorskip("pinocchio")
+    model = ArmModel("right")
+    q = model.deg_to_q(np.array([-35., 0., 0., 100., 0., 0., 25.]))
+    _, pos = model.fk(q)
+    rgb, depth, tray = scene()
+    tray.plan_slots(1)
+    # Shorten the tray along the approach direction to put the footprint over its edge.
+    tray.corners = np.array([tray.project(tray.slots[0]+tray.basis.T @ [x, y])
+                             for x in (.075, -.075) for y in (.1, -.1)])
+    place = Placement("right", model, pos[2]-.06, .03, 0.)
+    err = np.array([.052, 0.])
+    place.target_world = pos[:2]+err
+    image, zmap = body_scene(rgb, depth, tray, "right", .06, err)
+
+    def tick(now: float, t: float) -> None:
+        place.update(now, 1/30, q, -40., 4., tray, image, zmap, now, q,
+                     use_masks=True, detection=masked_frame(image, zmap, t))
+
+    for i in range(4):
+        tick(.01+i*.02, .01)
+    assert place.above_samples == 1, place.trace[-1]
+    tick(.2, .01)
+    assert place.above_samples == 0
+    for i in range(4):
+        tick(.3+i*.03, .3+i*.03)
+    assert place.phase == "align", place.trace[-1]
+    assert place.trace[-1]["near_slot_one"] and not place.trace[-1]["footprint_inside"]
+    assert not place.reason
+    assert place.aligned == 0
+
+
+def test_014246_bias_depth_gap_and_early_handoff() -> None:
+    """A bad TCP translation must not filter out the cloud needed to measure it."""
+    pytest.importorskip("pinocchio")
+    model = ArmModel("right")
+    q = model.deg_to_q(np.array([-35., 0., 0., 100., 0., 0., 25.]))
+    _, pos = model.fk(q)
+    rgb, depth, tray = scene()
+    tray.plan_slots(1)
+    tray.corners = np.array([tray.project(tray.slots[0]+tray.basis.T @ [x, y])
+                             for x in (.075, -.075) for y in (.11, -.11)])
+    place = Placement("right", model, pos[2]-.06, .03, 0.)
+    error = np.array([0., .088])
+    place.target_world = pos[:2]+error+[.035, 0.]
+    image, zmap = body_scene(rgb, depth, tray, "right", .06, error)
+
+    def tick(i: int, missing: bool = False) -> dict:
+        now = i/30
+        result = masked_frame(image, np.zeros_like(zmap) if missing else zmap, now)
+        place.update(now, 1/30, q, -36., 4., tray, image, zmap, now, q,
+                     use_masks=True, detection=result)
+        return place.trace[-1]
+
+    for i in range(4):
+        assert tick(i)["body_fit_status"] == "tcp_mismatch"
+        assert place.above_samples == 0
+    for i in (4, 5):
+        row = tick(i)
+        assert row["center_inside"] and not row["footprint_inside"] and not row["near_slot_one"]
+    np.testing.assert_allclose(place.tcp_bias, [-.035, 0.], atol=.003)
+    assert place.above_samples == 2
+    for i in (6, 7):
+        assert tick(i, True)["above_samples"] == 2
+        assert place.phase == "carry"
+    assert tick(8)["handoff"] == "center_inside"
+    assert place.phase == "align"
+    place.aligned = 4
+    before = place.q_cmd.copy()
+    tick(9, True)
+    assert place.phase == "align" and not place.aligned
+    assert place.trace[-1]["xy_source"] == "locked_tcp"
+    step = model.fk(place.q_cmd)[1] - model.fk(before)[1]
+    assert step[:2] @ error > 0 and abs(step[2]) < .0001
+    tick(14, True)
+    assert not place.reason and place.phase == "align"
+
+
+def test_014246_cap_translation_requires_paired_body() -> None:
+    place = Placement("right", None, .3, .03, 0.)
+    rec = dict(ego_masks=1, body_x_mm=10., body_y_mm=5., cap_x_mm=45., cap_y_mm=7.)
+    for i in range(5):
+        place._observe_cap(i/30, rec)
+    np.testing.assert_array_equal(place.cap_bias, np.zeros(2))
+    for i in range(5, 10):
+        place._observe_cap(i/30, dict(rec, independent_body=1))
+    np.testing.assert_allclose(place.cap_bias, [-.035, -.002])
+    for i in range(10, 16):
+        place._correct_prediction(i/30, np.zeros(2), np.array([.035, 0.]), rec)
+    np.testing.assert_array_equal(place.tcp_bias, np.zeros(2))
+
+
+def test_014246_foreground_and_42_remaining_label_points() -> None:
+    rgb, depth, tray = scene()
+    tray.plan_slots(1)
+    image, zmap = body_scene(rgb, depth, tray, "right", .06, np.zeros(2))
+    result = masked_frame(image, zmap, .1)
+    mask = result.boxes[0].mask
+    assert tray.foreground_fraction("right", np.zeros(2), .06, .03, depth) == 0.
+    v, u = np.where(cv2.erode(mask.astype(np.uint8), np.ones((3, 3), np.uint8)))
+    z = zmap[v, u]
+    points = np.column_stack(((u-320)*z/400, (v-240)*z/400, z))
+    center = tray.basis @ tray.slots[0]
+    near = (center-points @ tray.basis.T) @ center > .023*np.linalg.norm(center)
+    idx = np.flatnonzero(near)
+    selected = idx[np.linspace(0, len(idx)-1, 42).astype(int)]
+    result.depth_m = np.full_like(zmap, .2)
+    result.depth_m[v[selected], u[selected]] = z[selected]
+    info = {}
+    error = tray.mask_error("right", result, .03, .06, None, np.zeros(2), info)
+    assert info["body_local_points"] == 42 and info["foreground_fraction"] >= .3
+    assert info.get("sparse_label") and np.linalg.norm(error) < .003, info
+    result.depth_m.fill(.2)
+    assert tray.mask_error("right", result, .03, .06, None, np.zeros(2), {}) is None
+
+
+def test_015549_bias_window_rejects_outlier_and_expires() -> None:
+    place = Placement("right", None, .3, .03, 0.)
+    raw = np.zeros(2)
+    rec = {"independent_body": 1}
+    for i, x in enumerate([.032, .033, -.020, .031, .032, .034]):
+        place._correct_prediction(i*.08, raw, np.array([x, 0.]), rec)
+    np.testing.assert_allclose(place.tcp_bias, [.032, 0.])
+    place._correct_prediction(1., raw, np.array([-.02, 0.]), rec)
+    assert len(place.bias_samples) == 1
+    np.testing.assert_allclose(place.tcp_bias, [.032, 0.])
+
+
+def test_015549_tip_rejects_blank_and_background(monkeypatch: pytest.MonkeyPatch) -> None:
+    rgb, depth, tray = scene()
+    assert left_tip(np.zeros_like(rgb), None, {}) is None
+    tray.plan_slots(1)
+    pixel = np.array(tray.project(tray.slots[0]))
+    monkeypatch.setattr("openarm_src.grasp.ego_tip.left_tip", lambda *args: pixel)
+    tip = RightTip()
+    for t in range(7):
+        rec = {}
+        assert tip.observe(tray, rgb, depth, .04, t/30, np.eye(3), .03, None, None, rec) is None
+        assert rec["body_fit_status"] == "tip_depth"
+    assert tip.offset is None

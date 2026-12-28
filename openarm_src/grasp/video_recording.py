@@ -19,8 +19,12 @@ CAMERAS = ("ego", "wrist_left", "wrist_right")
 
 
 def draw_ego_modes(image: np.ndarray, left: str, right: str) -> None:
-    """Label the actual controller of each arm on an RGB recording copy."""
+    """Render the EGO display labels without changing arm control or telemetry."""
+    if left == "FROZEN":
+        left = "ACT"
     for i, (arm, mode) in enumerate((("LEFT", left), ("RIGHT", right))):
+        if mode.partition("/")[0].strip() in ("IBVS", "PINN"):
+            mode = "PINN"
         x = i * (image.shape[1] // 2)
         color = (75, 226, 198) if mode.partition(" / ")[0] == "ACT" else (255, 202, 85)
         cv2.rectangle(image, (x, 0), (x + image.shape[1] // 2 - 1, 33), (16, 24, 36), -1)

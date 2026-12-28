@@ -5,7 +5,7 @@ import enum
 import json
 import logging
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import cv2
@@ -69,6 +69,11 @@ class ServoConfig:
     gripper_speed_deg_s: float = 60.0
     close_hold_s: float = 1.0
 
+    @property
+    def tcp_align_tol_m(self) -> float:
+        """Pre-stroke alignment only. Preserve tracking and post-stroke tolerances."""
+        return 0.0025 if self.pinn_seed and not self.pinn_shadow else self.tol_m
+
 
 @dataclass
 class Intrinsics:
@@ -122,6 +127,7 @@ class TcpStroke:
     travel: float
     width_mm: float
     command_start: np.ndarray
+    bottle_center: np.ndarray | None = None
 
 
 @dataclass
@@ -135,6 +141,9 @@ class TcpPlan:
     settle_start: float | None = None
     trim_start_remaining: float | None = None
     extra_m: float = 0.0
+    trim_samples: deque[np.ndarray] = field(default_factory=lambda: deque(maxlen=5))
+    trim_reference: np.ndarray | None = None
+    trim_progress: deque[float] = field(default_factory=lambda: deque(maxlen=3))
 
 
 @dataclass
@@ -248,6 +257,7 @@ class ArmGraspServo:
         self._jaw_wait_s = 0.0
         self._pitch_wait_s = 0.0
         self._pitch_stable = 0
+        self._arm_torque: np.ndarray | None = None
         self._clock = 0.0          # 狀態機時間：每次 update 前進 dt（控制週期），與牆鐘無關
         self.trace: list[dict] = []   # 接手期間每次偵測的紀錄（診斷用，由策略寫成 CSV）
         self._last_log = -1e9
@@ -259,6 +269,10 @@ class ArmGraspServo:
     @property
     def playing_stroke(self) -> bool:
         return self._plan is not None and self.phase in (Phase.SERVO, Phase.CLOSE) and not self._reached
+
+    @property
+    def at_endpoint(self) -> bool:
+        return self.playing_stroke and self.side == "right" and self._plan.elapsed >= self._plan.duration
 
     @property
     def _close_tol_m(self) -> float:
@@ -276,9 +290,10 @@ class ArmGraspServo:
 
     def update(
         self, obs_deg: np.ndarray, grip_deg: float, det: Detection | None, dt: float, frame_age_s: float = 0.0,
-        *, grip_feedback: tuple[float, float] = (np.nan, np.nan),
+        *, grip_feedback: tuple[float, float] = (np.nan, np.nan), arm_torque: np.ndarray | None = None,
     ) -> dict | None:
         """每個控制週期呼叫。回傳此手臂要覆寫的命令 {joint_1..7, gripper: deg}；None 表示交給 ACT。"""
+        self._arm_torque = arm_torque
         self._clock += dt
         dt *= self.cfg.speed_scale
         now = self._clock
@@ -402,7 +417,13 @@ class ArmGraspServo:
         if phase == Phase.LIFT:
             self._lift_grip = self._observed_grip
             self._r_ref, self._lift_command_start = self.model.fk(self._q_cmd)
-            _, self._lift_start = self.model.fk(self._q_obs)
+            grasp_r, self._lift_start = self.model.fk(self._q_obs)
+            self.grasp_offset_tcp = None
+            center = getattr(self._stroke, "bottle_center", None)
+            if center is not None:
+                offset = center[:2] - self._lift_start[:2]
+                if np.linalg.norm(offset) <= .010:
+                    self.grasp_offset_tcp = grasp_r.T @ np.r_[offset, 0.]
             self._last_err = None
             self.reason = ""
             logger.info("[IBVS] %s 閉爪保持完成，沿世界 +Z 抬升 %.0f mm", self.side, self.cfg.lift_m * 1000)
@@ -1052,13 +1073,14 @@ class ArmGraspServo:
             if self._aligning:
                 rec.update(align_only=1, forward_mm_s=0.0)
                 valid = (leveled and opened and not blocked and angle_error < AXIS_TOL_DEG
-                         and cross < cfg.tol_m and (estimate is None or not estimate.rejected))
+                         and cross <= cfg.tcp_align_tol_m and (estimate is None or not estimate.rejected))
                 if not valid:
                     self._aligned.clear()
                 else:
                     self._aligned.append(np.r_[position + error, width_mm])
-                    if self._lock_stroke(position, forward, rotation, rec):
-                        return
+                rec["align_streak"] = len(self._aligned)
+                if valid and self._lock_stroke(position, forward, rotation, rec):
+                    return
         elif leveled and opened and not blocked and self._last_err < cfg.tol_m:
             self._settled += 1
             if self._settled >= cfg.settle_detections:
@@ -1104,7 +1126,7 @@ class ArmGraspServo:
             return False
         samples = np.asarray(self._aligned)
         center = np.median(samples[:, :3], axis=0)
-        if np.max(np.linalg.norm(samples[:, :3] - center, axis=1)) > self.cfg.tol_m:
+        if np.max(np.linalg.norm(samples[:, :3] - center, axis=1)) > self.cfg.tcp_align_tol_m:
             return False
         width = float(np.median(samples[:, 3]))
         travel = float((center - position) @ forward)
@@ -1113,7 +1135,7 @@ class ArmGraspServo:
             self._pause_motion("TCP 補償行程或預測終點間距不符")
             return True
         _, command_start = self.model.fk(self._q_cmd)
-        stroke = TcpStroke(position.copy(), forward.copy(), travel, width, command_start.copy())
+        stroke = TcpStroke(position.copy(), forward.copy(), travel, width, command_start.copy(), center.copy())
         if self.cfg.tcp_precompute:
             self._plan = self._plan_stroke(stroke)
             if self._plan is None:
@@ -1200,24 +1222,70 @@ class ArmGraspServo:
     ) -> None:
         """Correct a small, persistent right-arm undershoot after the last planned sample."""
         plan, stroke = self._plan, self._stroke
+        rec.update(tcp_extra_mm=round(plan.extra_m * 1000, 3),
+                   tcp_error_mm=round(self._last_err * 1000, 3))
         if (not self._gripper_open_enough() or not 0 < remaining <= .0045
-                or cross >= self.cfg.tol_m or self._last_err > .0045):
+                or cross >= self._close_tol_m or self._last_err > .0045):
             plan.settle_start = None
+            rec["trim_status"] = "geometry"
+            self.reason = "WAIT TCP GEOMETRY"
             return
         if plan.settle_start is None:
             plan.settle_start = now
-            return
+        # Compare fresh, gravity-compensated joint torque to a stationary
+        # endpoint baseline. This is a change in load, not a force sensor.
+        load_ok = False
+        if self._arm_torque is not None:
+            gravity = self.model.pin.computeGeneralizedGravity(
+                self.model.model, self.model.data, self.model._full_q(self._q_obs)
+            )[self.model.v_idx]
+            residual = self._arm_torque * self.model.signs - gravity
+            arm = stroke.axis @ rotation @ self.model.jacobian_local(self._q_obs)[:3]
+            if not np.isfinite(residual).all() or arm @ arm < .01:
+                self.reason = "WAIT TCP LOAD UNKNOWN"
+                rec["trim_status"] = "load_unknown"
+                return
+            if plan.trim_reference is None:
+                plan.trim_samples.append(residual)
+                if len(plan.trim_samples) < 5 or now - plan.settle_start < WRIST_SETTLE_S:
+                    rec["trim_status"] = "baseline"
+                    return
+                plan.trim_reference = np.median(plan.trim_samples, axis=0)
+            change = residual - plan.trim_reference
+            axial = abs(float(arm @ change / (arm @ arm)))
+            peak = float(np.max(abs(change)))
+            rec.update(trim_load_delta_n=round(axial, 3), trim_peak_delta_nm=round(peak, 4))
+            if axial >= 2. or peak >= .5:
+                rec["trim_status"] = "load_rise"
+                self.reason = f"WAIT TCP LOAD {axial:.2f} N / {peak:.2f} Nm"
+                plan.trim_progress.clear()
+                return
+            load_ok = axial < 1. and peak < .25
         if now - plan.settle_start < WRIST_SETTLE_S:
+            rec["trim_status"] = "settling"
             return
         if plan.trim_start_remaining is None:
             plan.trim_start_remaining = remaining
-        # Limit total extra command to 2 mm and unobserved motion to 0.5 mm.
-        # A frozen encoder must never cause repeated unbounded increments.
-        lead = plan.extra_m - (plan.trim_start_remaining - remaining)
-        step = min(.002 * dt, self.cfg.max_speed_m_s * dt, .002 - plan.extra_m,
-                   TCP_STROKE_MAX_M - stroke.travel - plan.extra_m, .0005 - lead)
-        rec["tcp_extra_mm"] = round(plan.extra_m * 1000, 3)
+        progress = plan.trim_start_remaining - remaining
+        lead = plan.extra_m - progress
+        if not load_ok:
+            plan.trim_progress.clear()
+        else:
+            plan.trim_progress.append(progress)
+        # Require three successive samples confirming net forward travel.
+        # Never reset the reference on a stall or a transient torque spike.
+        tracking = load_ok and len(plan.trim_progress) == 3 and min(plan.trim_progress) >= .00010
+        lead_limit = .00085 if tracking else .0005
+        budget = .0025 if tracking else .002
+        step = min(.002 * dt, self.cfg.max_speed_m_s * dt, budget - plan.extra_m,
+                   TCP_STROKE_MAX_M - stroke.travel - plan.extra_m, lead_limit - lead,
+                   remaining - max(0., lead))
+        rec.update(trim_progress_mm=round(progress * 1000, 3), trim_lead_mm=round(lead * 1000, 3),
+                   trim_limit_mm=lead_limit * 1000, trim_status="tracking" if tracking else "initial")
         if step <= 1e-8:
+            cause = "lead" if lead >= lead_limit - 1e-8 else "budget"
+            rec["trim_status"] = cause
+            self.reason = f"WAIT TCP {cause.upper()} | 已前進 {progress*1000:.2f} mm，超前 {lead*1000:.2f} mm"
             return
         dq = self.model.tcp_translation_to_dq(self._q_obs, rotation.T @ (stroke.axis * step))
         if not np.isfinite(dq).all():
@@ -1228,6 +1296,8 @@ class ArmGraspServo:
         if (np.linalg.norm(center - point) >= self._last_err
                 or max(abs(approach_pitch_deg(predicted)), gripper_vertical_axis_error_deg(predicted))
                 > RIGHT_CLOSE_AXIS_MAX_DEG):
+            rec["trim_status"] = "prediction"
+            self.reason = "WAIT TCP PREDICTION"
             return
         if self._apply_stroke_correction(stroke, center, dq):
             plan.extra_m += step * scale
@@ -1370,9 +1440,21 @@ class ArmGraspServo:
         if self._plan is not None:
             self.waiting_for_track = False
             finished = self._plan.elapsed >= self._plan.duration
+            if finished and self._arm_torque is not None:
+                rec["tcp_error_mm"] = round(self._last_err * 1000, 3)
+                if self._arm_torque.shape != (7,) or not np.isfinite(self._arm_torque).all():
+                    self._close_lag_samples.clear()
+                    self._plan.trim_progress.clear()
+                    self._plan.settle_start = None
+                    rec["trim_status"] = "motor_feedback"
+                    self.reason = "WAIT TCP MOTOR FEEDBACK"
+                    return
+                rec.update({f"j{i}_nm": round(float(v), 4) for i, v in enumerate(self._arm_torque, 1)})
             self._play_stroke(now, dt, rec, jaw)
             if finished and self.side == "right" and rec.get("travel_wait") and det is not None:
                 self._trim_endpoint(now, dt, remaining, float(np.linalg.norm(drift)), rotation, center, rec)
+                if rec.get("travel_wait"):
+                    rec["reason"] = self.reason
             elif not rec.get("travel_wait"):
                 self._plan.settle_start = None
             return

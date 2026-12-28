@@ -10,7 +10,11 @@ fi
 
 set -e
 cd "$(dirname "$0")/../.."
-conda_base="$(conda info --base)"
+if [[ -n "${CONDA_EXE:-}" && -f "${CONDA_EXE%/bin/conda}/etc/profile.d/conda.sh" ]]; then
+  conda_base="${CONDA_EXE%/bin/conda}"
+else
+  conda_base="$(conda info --base)"
+fi
 source "$conda_base/etc/profile.d/conda.sh"
 conda activate "${CONDA_ENV:-lerobot}"
 set -u
