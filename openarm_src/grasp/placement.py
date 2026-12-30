@@ -765,7 +765,6 @@ class Placement:
         self.reason = ""
         self.trace: list[dict] = []
         self.anchor: np.ndarray | None = None
-        self.descend_start = 0.0
         self.command_z = 0.0
         self.last_stamp = -np.inf
         self.last_mask_stamp = -np.inf
@@ -1005,8 +1004,8 @@ class Placement:
             while True:
                 dq *= min(1., np.deg2rad(12 * dt) / max(1e-9, np.max(np.abs(dq))))
                 target = self.model.q_to_deg(self.q_cmd + dq)
-                lock2 = (self.side == "right" and not locked[1]
-                         and target[1] < self.model.clip_deg(target)[1])
+                j2_limit_error = target[1] - self.model.clip_deg(target)[1]
+                lock2 = not locked[1] and (j2_limit_error < 0 if self.side == "right" else j2_limit_error > 0)
                 lock7 = not locked[6] and max(abs(lag7), abs(lag7 + dq[6])) >= np.deg2rad(4.8)
                 if not (lock2 or lock7):
                     break
@@ -1508,15 +1507,12 @@ class Placement:
                     self.anchor = pos.copy()
                     self.lift_bias = self.q_cmd - q
                     self.command_z = float(pos[2])
-                    self.descend_start = now
             rec["aligned_samples"] = self.aligned
             return self.command()
 
-        # Right LOWER uses the 10-degree measured pose check above. Temporary
+        # LOWER uses the 10-degree measured pose check above. Temporary
         # holds resume from fresh feedback, regardless of elapsed phase time.
         if np.linalg.norm(pos[:2] - self.anchor[:2]) > 0.008:
-            return self.pause("DRIFT")
-        if self.side != "right" and (tilt > 5.5 or now - self.descend_start > 20):
             return self.pause("DRIFT")
         sent = self.command_z - self.model.fk(self.q_cmd - self.lift_bias)[1][2]
         lead = sent - (self.anchor[2] - pos[2])
@@ -1526,8 +1522,6 @@ class Placement:
         rec.update(lead_mm=round(1000 * lead, 2), unload_n=round(self.contact.drop, 3), contact=int(contact))
         if contact:
             self.phase = "release"
-        elif self.side != "right" and tilt > 5.:
-            self.reason = "DRIFT"  # Hold all motion but continue sampling contact.
         elif self.contact.since is not None or lead >= 0.003 or gap <= -0.002 or sent >= 0.13:
             self.reason = "CONTACT"
         else:

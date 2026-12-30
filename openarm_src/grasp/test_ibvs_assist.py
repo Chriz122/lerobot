@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
+import pytest
 
 from openarm_src.grasp.ibvs_assist import IbvsAssistStrategy
 
@@ -14,6 +15,8 @@ from openarm_src.grasp.ibvs_assist import IbvsAssistStrategy
 def _strategy(freeze: bool):
     st = IbvsAssistStrategy.__new__(IbvsAssistStrategy)
     st.config = SimpleNamespace(freeze_other_arm=freeze, preopen=False, pinn_seed=0, pinn_shadow=False)
+    st._selected_sides = None
+    st._held_poses = {}
     st._preopening = set()
     st._servos = {"left": SimpleNamespace(active=False), "right": SimpleNamespace(active=False)}
     st._frozen = {}
@@ -114,8 +117,8 @@ def test_default_setup_uses_both_wrists_without_teaching(monkeypatch) -> None:
         assert isinstance(servo.target, GeometricTarget)
         assert servo.target.query == "bottle"
         assert servo.target.require_mask
-        assert (servo.fusion is not None) == (side == "right")
-        assert servo.cfg.tol_m == (0.002 if side == "right" else 0.003)
+        assert servo.fusion is not None
+        assert servo.cfg.tol_m == 0.002
         assert servo.cfg.tcp_finish and servo.cfg.tcp_precompute
         assert robot.cameras[f"wrist_{side}"].config.align_depth_to_color is True
 
@@ -556,12 +559,11 @@ def test_214146_shutdown_interpolation_respects_both_gripper_limits() -> None:
 
 def test_215527_left_pose_overrides_act_and_interpolation() -> None:
     st = _strategy(freeze=False)
-    st._locked_left = {}
     st._orig_send = lambda cmd: cmd
     pose = {f"left_joint_{i}.pos": float(i) for i in range(1, 8)}
     pose["left_gripper.pos"] = -3.
-    st._lock_left_once(pose)
-    st._lock_left_once(dict.fromkeys(pose, 11.))
+    st._hold_side_once("left", pose)
+    st._hold_side_once("left", dict.fromkeys(pose, 11.))
     st._overrides = {"left_gripper.pos": -55.}
     assert st._control_label("left") == "FROZEN"
     assert st._send_controlled_action({}) == pose
@@ -585,6 +587,51 @@ def test_011403_count_uses_distinct_ego_frames_then_freezes() -> None:
         for _ in range(3):
             st._count_bottles(None, float(i))
         assert st._bottle_count == (1 if i >= 6 else 0)
+
+
+@pytest.mark.parametrize("single_side", ["left", "right"])
+def test_single_bottle_releases_only_same_side_then_pair_releases_both(single_side: str) -> None:
+    from openarm_src.grasp.detector import Box, Detection
+
+    st = _strategy(freeze=True)
+    st.config.home_after_place = True
+    st.config.place_once = False
+    st._selected_sides = set()
+    st._held_poses = {side: {f"{side}_joint_1.pos": 10.} for side in ("left", "right")}
+    st._placements = {}
+    st._detector = Mock()
+    st._side_history, st._count_history = deque(maxlen=7), deque(maxlen=7)
+    st._count_stamp = st._count_frame = -1
+    st._bottle_count = 0
+    for servo in st._servos.values():
+        servo.phase = SimpleNamespace(value="idle")
+    left = Box(20, 160, 70, 320, .8)
+    right = Box(460, 160, 520, 320, .8)
+    single = left if single_side == "left" else right
+    other = right if single_side == "left" else left
+    scenes = [[single]] * 5 + [[other]] * 5 + [[left, right]] * 5
+    for i, boxes in enumerate(scenes):
+        st._detector.latest.return_value = Detection("ego", i, float(i), boxes, image_hw=(480, 640))
+        for _ in range(2):
+            st._count_bottles(None, float(i))
+        expected = set() if i < 4 else {single_side}
+        if i == len(scenes) - 1:
+            expected = {"left", "right"}
+        assert st._selected_sides == expected
+        assert set(st._held_poses) == {"left", "right"} - expected
+        if i == 4:
+            st._placements[single_side] = SimpleNamespace(phase="placed")
+            assert st._placement_finished()
+            st._placements.clear()
+    assert st._bottle_count == 2
+    st._servos["right"].active = True
+    overrides = {}
+    st._freeze_others(OBS, overrides)
+    assert not overrides
+    st._placements["right"] = SimpleNamespace(phase="placed")
+    assert not st._placement_finished()
+    st._placements["left"] = SimpleNamespace(phase="placed")
+    assert st._placement_finished()
 
 
 def test_wrist_has_no_top_left_status_or_fusion_caption() -> None:

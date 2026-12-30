@@ -10,14 +10,14 @@ import pytest
 from openarm_src.grasp import video_recording
 
 
-def test_ego_frozen_left_uses_act_label_and_color_only_on_left() -> None:
+def test_ego_frozen_arms_use_act_label_and_color_on_both_sides() -> None:
     image = np.zeros((480, 640, 3), dtype=np.uint8)
     expected = np.zeros_like(image)
     video_recording.draw_ego_modes(image, "FROZEN", "FROZEN")
-    video_recording.draw_ego_modes(expected, "ACT", "FROZEN")
+    video_recording.draw_ego_modes(expected, "ACT", "ACT")
     np.testing.assert_array_equal(image, expected)
     np.testing.assert_array_equal(image[5, 1], [75, 226, 198])
-    np.testing.assert_array_equal(image[5, 321], [255, 202, 85])
+    np.testing.assert_array_equal(image[5, 321], [75, 226, 198])
 
 
 def test_recorder_writes_raw_and_annotated_streams_at_configured_rate(tmp_path, monkeypatch) -> None:

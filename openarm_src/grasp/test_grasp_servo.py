@@ -1185,10 +1185,14 @@ def test_pitch_sag_recovers_with_measured_feedback_and_closes() -> None:
     assert result["reserve_breach"] == 0
 
 
-def _tcp_fixture(gap: float = .076, width: float = .060, *, precompute: bool = True) -> tuple[ArmGraspServo, np.ndarray, Detection]:
+def _tcp_fixture(gap: float = .076, width: float = .060, *, precompute: bool = True, side: str = "right") -> tuple[ArmGraspServo, np.ndarray, Detection]:
     base, obs, det = near_pitch_excursion()
+    model = base.model if side == "right" else ArmModel(side)
     obs[6] = 25.
-    servo = ArmGraspServo("right", base.model, base.target, INTR, WH,
+    if side == "left":
+        obs[[0, 6]] *= -1
+    det.camera = f"wrist_{side}"
+    servo = ArmGraspServo(side, model, base.target, INTR, WH,
                           ServoConfig(bottle_fusion=True, tcp_finish=True, tol_m=.002, tcp_precompute=precompute))
     servo._enter(Phase.SERVO, 0., obs, -62.)
     q = servo.model.deg_to_q(obs)
@@ -1203,9 +1207,10 @@ def _tcp_fixture(gap: float = .076, width: float = .060, *, precompute: bool = T
 
 
 @pytest.mark.parametrize("width", [.054, .060, .066])
-def test_tcp_finish_locks_geometry_once_and_ignores_near_depth(width: float) -> None:
+@pytest.mark.parametrize("side", ["right", "left"])
+def test_tcp_finish_locks_geometry_once_and_ignores_near_depth(width: float, side: str) -> None:
     """The camera offset is 80 mm behind the TCP. Only the remaining axial distance is commanded."""
-    servo, obs, det = _tcp_fixture(width=width)
+    servo, obs, det = _tcp_fixture(width=width, side=side)
     for i in range(3):
         det.frame_id += 1
         servo.update(obs, -62., det, 1 / 30)
@@ -1219,10 +1224,10 @@ def test_tcp_finish_locks_geometry_once_and_ignores_near_depth(width: float) -> 
         det.depth_m[:, 30:-30] = (0., .065, .23)[i % 3]
         cmd = servo.update(obs, -62., det, 1 / 30)
         assert servo._stroke is stroke
-        if cmd["right_gripper.pos"] > -62.:
+        if cmd[f"{side}_gripper.pos"] > -62.:
             break
-        obs = np.array([cmd[f"right_joint_{j}.pos"] for j in range(1, 8)])
-    assert servo._reached and cmd["right_gripper.pos"] > -62.
+        obs = np.array([cmd[f"{side}_joint_{j}.pos"] for j in range(1, 8)])
+    assert servo._reached and cmd[f"{side}_gripper.pos"] > -62.
     _, pos = servo.model.fk(servo.model.deg_to_q(obs))
     assert np.linalg.norm(pos - stroke.start - stroke.travel * stroke.axis) < .001
     assert sum(row.get("tcp_lock", 0) for row in servo.trace) == 1
@@ -1994,3 +1999,82 @@ def test_012447_trim_needs_motion_and_light_load(case: str) -> None:
         assert plan.extra_m < .00035 and servo.trace[-1]["trim_status"] == "load_rise"
     else:
         assert plan.extra_m <= .000501 and servo.trace[-1]["trim_status"] == "lead"
+
+
+def test_left_clipped_contour_recenters_before_three_fresh_depth_frames() -> None:
+    servo, obs, det = _tcp_fixture(side="left")
+    good = det.boxes[0]
+    mask = np.zeros(WH[::-1], dtype=bool)
+    mask[25:200, :220] = True
+    edge = Box(0, 25, 220, 200, .8, mask=mask)
+    q = servo.model.deg_to_q(obs)
+    world = servo._box_point_w(servo.feature(edge), .15, q)
+    optical_center = np.array([INTR.cx, INTR.cy])
+
+    def pixel_error(joints: np.ndarray) -> float:
+        rot, pos = servo.model.fk(joints)
+        ray = servo.target.r_tcp_cam.T @ (rot.T @ (world-pos) - servo.target.cam_p_tcp)
+        return np.linalg.norm(ray[:2] / ray[2] * [INTR.fx, INTR.fy])
+
+    det.boxes = [edge]
+    good_depth = det.depth_m.copy()
+    det.depth_m[mask] = 0.  # No usable bottle depth, but the surrounding range image is live.
+    det.frame_id += 1
+    servo.update(obs, -62., det, 1/30)
+    row = servo.trace[-1]
+    assert "瓶身左側裁切" in row["candidate_decisions"]
+    assert row["reason"] == "EDGE RECENTER" and row["forward_mm_s"] == row["align_streak"] == 0
+    assert pixel_error(servo._q_cmd) < pixel_error(q)
+    assert np.linalg.norm(servo.feature(edge)-optical_center) > 50
+    assert servo._stroke is None and not servo._aligned
+
+    # A centered contour alone still cannot authorize a stroke.
+    good.mask = np.zeros_like(mask)
+    good.mask[:210, round(good.x0):round(good.x1)+1] = True
+    det.boxes = [good]
+    det.depth_m[good.mask] = 0.
+    det.frame_id += 1
+    servo.update(obs, -62., det, 1/30)
+    assert servo.trace[-1]["track_wait"] and "深度不足" in servo.trace[-1]["candidate_decisions"]
+    det.depth_m[:] = good_depth
+    for expected in (1, 2, 3):
+        det.frame_id += 1
+        servo.update(obs, -62., det, 1/30)
+        assert servo.trace[-1]["align_streak"] == expected
+        assert servo.playing_stroke == (expected == 3)
+    for _ in range(220):
+        det.frame_id += 1
+        cmd = servo.update(obs, -62., det, 1/30)
+        if cmd["left_gripper.pos"] > -62.:
+            break
+        obs = np.array([cmd[f"left_joint_{i}.pos"] for i in range(1, 8)])
+    assert servo._reached and cmd["left_gripper.pos"] > -62.
+
+
+def test_left_contour_recovery_brings_stationary_bottle_into_view_with_encoder_feedback() -> None:
+    servo, obs, det = _tcp_fixture(side="left")
+    world = servo._box_point_w(np.array([61., 45.]), .155, servo.model.deg_to_q(obs))
+    servo._lock_w = world.copy()
+    for frame in range(180):
+        rot, pos = servo.model.fk(servo.model.deg_to_q(obs))
+        ray = servo.target.r_tcp_cam.T @ (rot.T @ (world - pos) - servo.target.cam_p_tcp)
+        pixel = ray[:2] / ray[2] * [INTR.fx, INTR.fy] + [INTR.cx, INTR.cy]
+        x, y = np.rint(pixel).astype(int)
+        x0, x1 = max(0, x-72), min(WH[0]-1, x+72)
+        y0, y1 = max(0, y-75), min(WH[1]-1, y+75)
+        mask = np.zeros(WH[::-1], dtype=bool)
+        mask[y0:y1+1, x0:x1+1] = True
+        det.boxes = [Box(x0, y0, x1, y1, .8, mask=mask), Box(300, 0, 360, 90, .01)]
+        det.depth_m.fill(ray[2])
+        det.frame_id += 1
+        cmd = servo.update(obs, -62., det, 1/30)
+        assert not servo.playing_stroke and not servo._reached
+        if not servo._edge_recovering:
+            assert frame > 1 and x0 > 4
+            assert np.max(abs(ray[:2] / ray[2])) <= .102
+            break
+        assert "分數低" in servo.trace[-1]["candidate_decisions"]
+        assert servo.trace[-1]["align_streak"] == 0
+        obs = np.array([cmd[f"left_joint_{i}.pos"] for i in range(1, 8)])
+    else:
+        pytest.fail("left contour did not return to the central region")

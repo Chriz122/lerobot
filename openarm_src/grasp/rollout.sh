@@ -46,7 +46,7 @@ exec python -m openarm_src.rollout_home \
   --strategy.type=ibvs_assist --strategy.detector=yoloe \
   --strategy.pinn_seed="$pinn_seed" --strategy.pinn_shadow="$pinn_shadow" \
   --strategy.yoloe_model="$HOME/models/yoloe/yoloe-26s-seg.pt" \
-  --strategy.arms=right --strategy.lock_left=true --strategy.observe_only="${OBSERVE_ONLY:-false}" \
+  --strategy.arms=left,right --strategy.auto_dual_arm=true --strategy.observe_only="${OBSERVE_ONLY:-false}" \
   --strategy.freeze_other_arm=false --strategy.tray_place=true --strategy.preopen=true --strategy.contact_grip=true \
   --policy.path="$HOME/models/act_openarm_v3/200000/pretrained_model" \
   --robot.type=bi_openarm_follower --robot.id=bi_follower \

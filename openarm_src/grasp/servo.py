@@ -20,6 +20,8 @@ if TYPE_CHECKING:
     from .placement import ContactGrip
 
 logger = logging.getLogger(__name__)
+candidate_log = logging.getLogger(__name__ + ".candidates")
+candidate_log.propagate = False
 
 
 class Phase(enum.Enum):
@@ -100,10 +102,10 @@ CAMERA_RESERVE_M = 0.040
 D405_ALIGNMENT_MIN_M = 0.070
 TCP_HANDOFF_M = 0.077
 TCP_STROKE_MAX_M = 0.040
-RIGHT_CLOSE_TOL_M = 0.003
-RIGHT_TRIM_CROSS_TOL_M = 0.0025
-RIGHT_CLOSE_AXIS_MAX_DEG = 2.0
-RIGHT_CLOSE_JOINT_MAX_DEG = {0: 2.5, JOINT6: 2.0}
+TCP_CLOSE_TOL_M = 0.003
+TCP_TRIM_CROSS_TOL_M = 0.0025
+TCP_CLOSE_AXIS_MAX_DEG = 2.0
+TCP_CLOSE_JOINT_MAX_DEG = {0: 2.5, JOINT6: 2.0}
 TCP_RECOVERY_MAX_M = 0.006
 TCP_RECOVERY_SPEED_M_S = 0.004
 TURN_CLEARANCE_M = 0.070
@@ -219,6 +221,7 @@ class ArmGraspServo:
         self._last_det_id = -1
         self._lock_w: np.ndarray | None = None       # 鎖定的瓶子點（基座座標，m）
         self.tracked: tuple[int, Box] | None = None  # (frame_id, 框)：目前追蹤的那一個框（存圖用）
+        self._edge_recovering = False
         self._bottle_width_mm: float | None = None
         self._last_good_t = 0.0
         self.waiting_for_track = False
@@ -273,11 +276,11 @@ class ArmGraspServo:
 
     @property
     def at_endpoint(self) -> bool:
-        return self.playing_stroke and self.side == "right" and self._plan.elapsed >= self._plan.duration
+        return self.playing_stroke and self._plan.elapsed >= self._plan.duration
 
     @property
     def _close_tol_m(self) -> float:
-        return RIGHT_CLOSE_TOL_M if self.side == "right" and self._plan is not None else self.cfg.tol_m
+        return TCP_CLOSE_TOL_M if self._plan is not None else self.cfg.tol_m
 
     def status(self) -> str:
         err = f" 誤差 {self._last_err * 1000:.2f}mm" if self._last_err is not None else ""
@@ -653,7 +656,7 @@ class ArmGraspServo:
 
     def _candidates(
         self, det: Detection, min_score: float, specific_only: bool = False,
-        reasons: list[str] | None = None,
+        reasons: list[str] | None = None, decisions: dict[int, str] | None = None,
     ) -> list[tuple[Box, float]]:
         out = []
         for b in det.boxes:
@@ -668,16 +671,88 @@ class ArmGraspServo:
             elif b.mask is not None and (b.mask.shape != det.depth_m.shape or not b.mask.any()):
                 reason = "遮罩無效"
             elif b.x0 <= EDGE_PX or b.x1 >= self.image_w - 1 - EDGE_PX:
-                reason = "瓶身左右裁切"
+                reason = "瓶身左側裁切" if b.x0 <= EDGE_PX else "瓶身右側裁切"
             else:
                 z = box_depth_m(det, b, center=self.feature(b))
                 if z is not None and (not self.cfg.tcp_finish or z > D405_ALIGNMENT_MIN_M + 1e-9):
                     out.append((b, z))
                     continue
                 reason = "瓶身深度不足" if z is None else "對準深度須大於 70 mm"
+            if decisions is not None:
+                decisions[id(b)] = reason
             if reasons is not None:
                 reasons.append(reason)
         return out
+
+    def _log_candidates(self, det: Detection, decisions: dict[int, str]) -> str:
+        detail = " | ".join(f"#{i} {decisions[id(b)]} ({b.score:.2f})"
+                            for i, b in enumerate(det.boxes)) or "無候選框"
+        candidate_log.info("[%s] %s frame=%d %s", self.side, self.phase.value, det.frame_id, detail)
+        return detail
+
+    def _recover_left_edge(
+        self, det: Detection, rotation: np.ndarray, position: np.ndarray, dt: float, now: float, rec: dict
+    ) -> bool:
+        """Turn around the optical center using only the locked bottle's visible silhouette."""
+        if self._lock_w is None or det.depth_m is None or det.depth_m.shape != (self.image_h, self.image_w):
+            return False
+        r_cam = self.target.r_tcp_cam
+        point = r_cam.T @ (rotation.T @ (self._lock_w - position) - self.target.cam_p_tcp)
+        if not np.isfinite(point).all() or point[2] <= D405_ALIGNMENT_MIN_M:
+            return False
+        focal = np.array([self.intr.fx, self.intr.fy])
+        center = np.array([self.intr.cx, self.intr.cy])
+        expected = center + focal * point[:2] / point[2]
+        matches = [b for b in det.boxes if b.score >= self.cfg.track_score and b.mask is not None
+                   and b.mask.shape == det.depth_m.shape and b.mask.any()
+                   and b.x0 - EDGE_PX <= expected[0] <= b.x1 + EDGE_PX
+                   and b.y0 - EDGE_PX <= expected[1] <= b.y1 + EDGE_PX]
+        if len(matches) != 1:
+            return False
+        box = matches[0]
+        clipped = box.x0 <= EDGE_PX
+        if (not self._edge_recovering and not clipped) or box.x1 >= self.image_w - 1 - EDGE_PX:
+            return False
+        pixel = self.feature(box)
+        error = (pixel - center) / focal
+        if not clipped and max(abs(error)) <= .10:
+            self._edge_recovering = False
+            return False
+        self._edge_recovering = True
+        self._wait_for_track(now)
+        self.tracked = (det.frame_id, box)
+        rec.update(edge_recenter=1, u=round(pixel[0], 1), v=round(pixel[1], 1),
+                   align_streak=0, forward_mm_s=0.)
+        if not np.any(np.isfinite(det.depth_m) & (det.depth_m > .03)):
+            self.reason = "EDGE WAIT DEPTH"
+            rec["reason"] = self.reason
+            return True
+        depth = box_depth_m(det, box, center=pixel)
+        if depth is None:
+            if not self._check_foreground(det.depth_m):
+                return True
+        elif not self._check_range(det, pixel, depth):
+            return True
+        elif min(depth, self.camera_range_m) <= D405_ALIGNMENT_MIN_M:
+            self._pause_for_clearance("貼邊恢復深度不足 70 mm")
+            return True
+        # Camera-local pitch/yaw turn the optical axis toward the contour.
+        # Offset the TCP translation to keep the camera center stationary.
+        omega = r_cam @ np.array([-error[1], error[0], 0.])
+        omega *= min(1., np.deg2rad(8.) / max(np.linalg.norm(omega), 1e-9)) * dt
+        twist = np.r_[-np.cross(omega, self.target.cam_p_tcp), omega]
+        dq = self.model.tcp_twist_to_dq(self._q_obs, twist)
+        dq *= min(1., np.deg2rad(12.) * dt / max(np.max(abs(dq)), 1e-9))
+        motor = self.model.q_to_deg(self._motor_target() + dq)
+        if not np.isfinite(motor).all() or np.any(motor != self.model.clip_deg(motor)):
+            self._pause_motion("貼邊恢復關節限位")
+            return True
+        self._q_cmd += dq
+        self._r_ref, _ = self.model.fk(self._q_cmd)
+        self.waiting_for_track = False
+        self.reason = "EDGE RECENTER"
+        rec["reason"] = self.reason
+        return True
 
     def feature(self, b: Box) -> np.ndarray:
         """Use the current mask centroid for tracking, depth sampling and display."""
@@ -799,7 +874,8 @@ class ArmGraspServo:
         cfg = self.cfg
         star = np.array([self.u_star, self.v_star])
         ok, reasons = [], []
-        for b, z in self._candidates(det, cfg.trigger_score, specific_only=True, reasons=reasons):
+        decisions: dict[int, str] = {}
+        for b, z in self._candidates(det, cfg.trigger_score, specific_only=True, reasons=reasons, decisions=decisions):
             px = float(np.linalg.norm(self.feature(b) - star))
             if z > cfg.trigger_max_depth_m:
                 reasons.append(f"太遠 {z * 100:.0f}cm")
@@ -814,11 +890,17 @@ class ArmGraspServo:
                     reasons.append(f"誤差 {err * 1000:.0f}mm 太大")
                 else:
                     ok.append((b, z))
+                    continue
+            decisions[id(b)] = reasons[-1]
         if not ok:
+            self._log_candidates(det, decisions)
             self.trigger_status = "、".join(reasons) or "未偵測到瓶子"
             self._streak = 0
             return None
         best = min(ok, key=lambda bz: np.linalg.norm(self.feature(bz[0]) - star))
+        for b, _ in ok:
+            decisions[id(b)] = "採用" if b is best[0] else "其他框較接近接手點"
+        self._log_candidates(det, decisions)
         p_w = self._box_point_w(self.feature(best[0]), best[1], self._q_obs)
         if self._streak and self._lock_w is not None and \
                 np.linalg.norm((p_w - self._lock_w)[:2]) > cfg.track_gate_m:
@@ -929,9 +1011,19 @@ class ArmGraspServo:
         if self._stroke is not None:
             self._tcp_step(det, now, dt, rotation, position)
             return
-        candidates = self._candidates(det, cfg.track_score)
+        decisions: dict[int, str] = {}
+        candidates = self._candidates(det, cfg.track_score, decisions=decisions)
         pick, lock_d = self._pick_locked(candidates, q, cfg.track_gate_m)
+        for box, depth in candidates:
+            if pick is not None and box is pick[0]:
+                decisions[id(box)] = "採用"
+            else:
+                surface = self._box_point_w(self.feature(box), depth, q)
+                distance = np.linalg.norm((surface - self._lock_w)[:2])
+                decisions[id(box)] = (f"超出鎖定範圍 {distance*1000:.1f} mm" if distance > cfg.track_gate_m
+                                      else "其他框較接近鎖定點")
         rec = dict(
+            candidate_decisions=self._log_candidates(det, decisions),
             t=round(now, 3), frame=det.frame_id, phase=self.phase.value, n_boxes=len(det.boxes),
             best_score=round(max((b.score for b in det.boxes), default=0.0), 3),
             n_scored=sum(b.score >= cfg.track_score for b in det.boxes), n_with_depth=len(candidates),
@@ -941,7 +1033,10 @@ class ArmGraspServo:
             **dict(zip(("lock_x", "lock_y", "lock_z"), np.round(self._lock_w, 4).tolist())),
         )
         self.trace.append(rec)
-        if pick is None:
+        if (self.side == "left" and not confirming and (self._edge_recovering or pick is None)
+                and self._recover_left_edge(det, rotation, position, dt, now, rec)):
+            return
+        if pick is None or self._edge_recovering:
             rec.update(track_wait=1, forward_mm_s=0.0)
             self._wait_for_track(now)
             return
@@ -1198,9 +1293,9 @@ class ArmGraspServo:
             rec["forward_mm_s"] = round(1000 * speed * self.cfg.speed_scale, 2)
             return
         # Confirm the physical endpoint only after the last sample was sent.
-        # Apply the wider attitude tolerance only at the right playback endpoint.
+        # Apply the wider attitude tolerance only at the playback endpoint.
         angle = max(abs(self.pitch_deg), jaw_deg)
-        in_spec = angle <= RIGHT_CLOSE_AXIS_MAX_DEG if self.side == "right" else angle < AXIS_TOL_DEG
+        in_spec = angle <= TCP_CLOSE_AXIS_MAX_DEG
         if not in_spec:
             self._close_lag_samples.clear()
             self.reason = "WAIT WRIST"
@@ -1222,12 +1317,12 @@ class ArmGraspServo:
         self, now: float, dt: float, remaining: float, cross: float,
         rotation: np.ndarray, center: np.ndarray, rec: dict,
     ) -> None:
-        """Correct a small, persistent right-arm undershoot after the last planned sample."""
+        """Correct a small, persistent undershoot after the last planned sample."""
         plan, stroke = self._plan, self._stroke
         rec.update(tcp_extra_mm=round(plan.extra_m * 1000, 3),
                    tcp_error_mm=round(self._last_err * 1000, 3))
         if (not self._gripper_open_enough() or not 0 < remaining <= .0045
-                or cross >= RIGHT_TRIM_CROSS_TOL_M or self._last_err > .0045):
+                or cross >= TCP_TRIM_CROSS_TOL_M or self._last_err > .0045):
             plan.settle_start = None
             rec["trim_status"] = "geometry"
             self.reason = "WAIT TCP GEOMETRY"
@@ -1297,7 +1392,7 @@ class ArmGraspServo:
         predicted, point = self.model.fk(self._q_obs + dq)
         if (np.linalg.norm(center - point) >= self._last_err
                 or max(abs(approach_pitch_deg(predicted)), gripper_vertical_axis_error_deg(predicted))
-                > RIGHT_CLOSE_AXIS_MAX_DEG):
+                > TCP_CLOSE_AXIS_MAX_DEG):
             rec["trim_status"] = "prediction"
             self.reason = "WAIT TCP PREDICTION"
             return
@@ -1456,7 +1551,7 @@ class ArmGraspServo:
                     return
                 rec.update({f"j{i}_nm": round(float(v), 4) for i, v in enumerate(self._arm_torque, 1)})
             self._play_stroke(now, dt, rec, jaw)
-            if finished and self.side == "right" and rec.get("travel_wait") and det is not None:
+            if finished and rec.get("travel_wait") and det is not None:
                 self._trim_endpoint(now, dt, remaining, float(np.linalg.norm(drift)), rotation, center, rec)
                 if rec.get("travel_wait"):
                     rec["reason"] = self.reason
@@ -1538,9 +1633,9 @@ class ArmGraspServo:
         settled = not np.any(outside_nominal)
         blocking_joint = worst
         samples = self._close_lag_samples
-        if self.side == "right" and self._plan is not None:
+        if self._plan is not None:
             limits = np.full(len(ARM_JOINTS), self.cfg.reach_tol_deg)
-            for joint, limit in RIGHT_CLOSE_JOINT_MAX_DEG.items():
+            for joint, limit in TCP_CLOSE_JOINT_MAX_DEG.items():
                 limits[joint] = limit
             outside_limits = magnitudes > limits + 1e-9
             if np.any(outside_limits):
@@ -1551,7 +1646,7 @@ class ArmGraspServo:
                 samples.append(errors)
                 spans = np.ptp(samples, axis=0) if len(samples) == samples.maxlen else None
                 unstable = []
-                for joint in RIGHT_CLOSE_JOINT_MAX_DEG:
+                for joint in TCP_CLOSE_JOINT_MAX_DEG:
                     stable = spans is not None and spans[joint] <= .1 + 1e-9
                     rec[f"close_j{joint + 1}_settled"] = int(stable)
                     if not stable:
