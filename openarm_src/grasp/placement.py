@@ -193,7 +193,7 @@ class Tray:
         foreground = (z > .15) & (z < expected-.015)
         supported = hits.sum() >= 5 and hits.any(0).sum() >= 2 and hits.any(1).sum() >= 2
         status = "partial" if supported else "missing"
-        if hits.sum() >= 28:
+        if hits.sum() >= 20:
             status = "visible"
         elif foreground.sum() >= 25 and not supported:
             status = "occluded"
@@ -478,19 +478,28 @@ class Tray:
 
 
 class Contact:
-    """Require unloading AND stalled descent near the expected support surface."""
+    """Identify support from unloaded motors and a stalled downward stroke."""
 
     def __init__(self) -> None:
         """Start with no candidate contact."""
         self.history: deque[tuple[float, float, float]] = deque()
         self.since: float | None = None
         self.drop = 0.0
+        self.descent_start_z: float | None = None
+        self.descent_confirmed = False
 
-    def update(self, now: float, z: float, load: float, gap: float | None, lead: float) -> bool:
+    def update(self, now: float, z: float, load: float, lead: float, *, tray: bool = False) -> bool:
         """Require sustained contact evidence from distinct, recent samples."""
         if self.history and not 0 < now - self.history[-1][0] <= 0.12:
             self.history.clear()
             self.since = None
+            self.descent_start_z = None
+            self.descent_confirmed = False
+        if tray:
+            if self.descent_start_z is None:
+                self.descent_start_z = z
+            if self.descent_start_z - z > .002 + 1e-12:
+                self.descent_confirmed = True
         self.history.append((now, z, load))
         while self.history[0][0] < now - 0.8:
             self.history.popleft()
@@ -500,13 +509,18 @@ class Contact:
             self.since = None
             return False
         self.drop = float(np.median([f for _, f in before]) - load)
-        candidate = (
-            (gap is None or abs(gap) <= 0.012)
-            and lead >= 0.001
-            and self.drop >= 0.8
-            and max(recent) - min(recent) <= 0.0007
-            and before[0][0] - z > 0.001
-        )
+        travel = before[0][0] - z
+        # During tray confirmation allow a 0.03 N fluctuation around the
+        # initial 0.8 N unloading threshold while all other cues remain valid.
+        unload_threshold = .77 if tray and self.since is not None else .8
+        loaded_stall = lead >= .001 and self.drop >= unload_threshold - 1e-12
+        if tray:
+            # Tray alignment is established by the caller. Use relative encoder
+            # travel and unloading, independent of the estimated bottle height.
+            loaded_stall |= lead >= .00065 and self.drop >= 1.5
+        sufficient_travel = self.descent_confirmed if tray else travel > .001
+        candidate = (loaded_stall and sufficient_travel
+                     and max(recent) - min(recent) <= (.0002 if tray else .0007))
         if not candidate:
             self.since = None
         elif self.since is None:
@@ -940,6 +954,10 @@ class Placement:
         if "tcp_tilt_deg" in row and self.reason != "MOTOR":
             joints = " ".join(f"J{i}={row[f'joint{i}_lag_deg']:+.2f}°" for i in range(1, len(ARM_JOINTS) + 1))
             details.append(f"TCP 傾角 {row['tcp_tilt_deg']:.2f}° | {joints}")
+        if row.get("j7_redistributed") and row.get("phase") == "lower" and "six_axis_dz_mm" in row:
+            details.append(f"J7 固定 | 六軸預估 ΔZ {row['six_axis_dz_mm']:+.2f} mm")
+            if "predicted_tilt_deg" in row:
+                details.append(f"TCP 預測傾角 {row['predicted_tilt_deg']:.3f}°")
         if "limit_axes" in row:
             details.append(f"限位 {row['limit_axes']}")
         if "left_mm" in row:
@@ -950,7 +968,7 @@ class Placement:
             details.append(f"托盤 {row['tray_visibility']} {row['tray_hits_grid']}/35")
         if "slot_distance_mm" in row:
             details.append(f"放置點 {row['slot_distance_mm']:.1f} mm | {row.get('xy_source')} | "
-                           f"對準 {row.get('aligned_samples', 0)}/5")
+                           f"對準 {row.get('aligned_samples', 0)}/{row['alignment_required']}")
         elif row.get("body_method") == "right_left_tip":
             details.append(f"右爪左尖端 {row['body_fit_status']} | 盤上確認 {row.get('above_samples', 0)}/3")
         elif "body_fit_status" in row:
@@ -978,16 +996,17 @@ class Placement:
         recovering = bool(np.any(angular) and r[2, 0] < np.cos(np.deg2rad(5.)))
         limit7 = np.deg2rad(4.5 if recovering else 5.)
         redistributed = False
-        if abs(lag7 + dq[6]) > limit7 and lag7 * dq[6] > 0:
+        lower_locked = (self.phase == "lower" and delta[2] < 0
+                        and max(abs(lag7), abs(lag7 + dq[6])) >= np.deg2rad(4.8))
+        if lower_locked or (abs(lag7 + dq[6]) > limit7 and lag7 * dq[6] > 0):
             horizontal = self.phase in ("carry", "align") and np.linalg.norm(delta[:2]) > 1e-8
-            if recovering or horizontal:
-                # Keep the loaded J7 target. Re-solve the complete twist, including
-                # the vertical hold, so horizontal ACT motion need not stall.
+            if recovering or horizontal or lower_locked:
+                # Hold the loaded J7 target and solve the TCP step with the remaining joints.
                 locked = np.zeros(7, dtype=bool)
                 locked[6] = True
                 dq = self.model.tcp_twist_to_dq(
                     q, np.r_[r.T @ delta, angular], locked_joints=locked,
-                    rotation_weight=.05 if horizontal else 1.,
+                    rotation_weight=.05 if horizontal or lower_locked else 1.,
                 )
                 redistributed = True
                 self.trace[-1]["j7_redistributed"] = 1
@@ -1007,6 +1026,14 @@ class Placement:
             step = candidate_p - self.model.fk(q)[1]
             self.trace[-1].update(six_axis_xy_mm=round(float(np.linalg.norm(step[:2])) * 1000, 3),
                                   six_axis_dz_mm=round(float(step[2]) * 1000, 3))
+            if lower_locked:
+                axis_z = candidate_r[2, 0]
+                predicted_tilt = np.degrees(np.arccos(np.clip(axis_z, -1., 1.)))
+                self.trace[-1]["predicted_tilt_deg"] = round(float(predicted_tilt), 3)
+                tilt_ok = axis_z >= np.cos(np.deg2rad(10.))
+                if step[2] >= 0 or np.linalg.norm(step[:2]) > -step[2] * .15 or not tilt_ok:
+                    self.reason = "J7 PATH"  # Hold motion while continuing motor contact sampling.
+                    return
             if horizontal and (step[:2] @ delta[:2] <= 0 or abs(step[2] - delta[2]) > .0005
                                or candidate_r[2, 0] < np.cos(np.deg2rad(5.))):
                 self.pause("J7 PATH")
@@ -1066,7 +1093,7 @@ class Placement:
 
         travel = float(self.anchor[2]-pos[2])
         lead = path.progress-LEFT-travel
-        contact = self.contact.update(now, pos[2], load, None, lead)
+        contact = self.contact.update(now, pos[2], load, lead)
         rec.update(down_mm=round(travel*1000, 3), lead_mm=round(lead*1000, 3),
                    unload_n=round(self.contact.drop, 3), contact=int(contact))
         if travel > DOWN+.0025:
@@ -1145,8 +1172,12 @@ class Placement:
         rec.update({f"joint{i}_lag_deg": round(float(error), 3) for i, error in enumerate(errors, 1)})
         rec.update(j7_obs_deg=round(float(self.model.q_to_deg(q)[6]), 3),
                    j7_sent_deg=round(float(self.model.q_to_deg(last_q)[6]), 3))
+        # Allow encoder jitter around the held J7 target during tray descent/release.
+        follow_blocked = lag > 5.
+        if not self.fixed_place and self.phase in ("lower", "release"):
+            follow_blocked = np.max(abs(errors[:6])) > 5. + 1e-9 or abs(errors[6]) > 5.1 + 1e-9
         if self.phase == "release":
-            if lag > 5.:
+            if follow_blocked:
                 return self.pause("POSE FOLLOW")
             self.grip = max(-60.0, self.grip - 40 * dt)
             if self.grip <= -60 and grip < -53:
@@ -1225,8 +1256,8 @@ class Placement:
             self.raising_clearance = gap < (.037 if self.raising_clearance else .035)
             if not self.raising_clearance:
                 self.raise_origin = None
-        if lag > 5. or tilt > 10.:
-            self.pause("POSE FOLLOW" if lag > 5. else "POSE TILT")
+        if follow_blocked or tilt > 10. + 1e-9:
+            self.pause("POSE FOLLOW" if follow_blocked else "POSE TILT")
             degrees = self.model.q_to_deg(q)
             if (not transporting or not visible or lag > 10. or tilt > 15.
                     or gap < 0. or np.any(degrees != self.model.clip_deg(degrees))):
@@ -1436,12 +1467,16 @@ class Placement:
                 rec["handoff_depth_mode"] = self.body_depth_mode
             return self.command()
         if self.phase == "align":
-            rec["slot_distance_mm"] = round(float(distance)*1000, 2)
+            required = 3 if len(tray.slots) == 1 else 5
+            rec.update(slot_distance_mm=round(float(distance)*1000, 2), alignment_required=required)
             if now - self.start > 22:
                 return self.pause("ALIGN TIMEOUT")
             if not (center_inside or full):
                 return self.pause("TRAY EDGE")
-            if distance > 0.008:
+            # A single bottle may land anywhere in the 5 cm circle around +1.
+            # Keep centering near a tray edge until the footprint fits.
+            tolerance = .050 if len(tray.slots) == 1 and full else .008
+            if distance > tolerance:
                 self.aligned = 0
                 velocity = error * min(1.6, 0.025 / distance)
                 self._move(np.r_[velocity * dt, 0.0], dt)
@@ -1453,7 +1488,7 @@ class Placement:
                 self.reason = "TRAY VERIFY"
             else:
                 self.aligned += 1
-                if self.aligned >= 5:
+                if self.aligned >= required:
                     self.phase = "lower"
                     self.anchor = pos.copy()
                     self.lift_bias = self.q_cmd - q
@@ -1462,18 +1497,22 @@ class Placement:
             rec["aligned_samples"] = self.aligned
             return self.command()
 
-        if (
-            r[2, 0] < np.cos(np.deg2rad(5))
-            or np.linalg.norm(pos[:2] - self.anchor[:2]) > 0.008
-            or now - self.descend_start > 20
-        ):
+        # Right LOWER uses the 10-degree measured pose check above. Temporary
+        # holds resume from fresh feedback, regardless of elapsed phase time.
+        if np.linalg.norm(pos[:2] - self.anchor[:2]) > 0.008:
+            return self.pause("DRIFT")
+        if self.side != "right" and (tilt > 5.5 or now - self.descend_start > 20):
             return self.pause("DRIFT")
         sent = self.command_z - self.model.fk(self.q_cmd - self.lift_bias)[1][2]
         lead = sent - (self.anchor[2] - pos[2])
-        contact = self.contact.update(now, pos[2], load, gap, lead)
+        contact = self.contact.update(now, pos[2], load, lead, tray=True)
+        rec.update(descent_confirmed=int(self.contact.descent_confirmed),
+                   support_stable_ms=round((now - self.contact.since) * 1000, 1) if self.contact.since is not None else 0.)
         rec.update(lead_mm=round(1000 * lead, 2), unload_n=round(self.contact.drop, 3), contact=int(contact))
         if contact:
             self.phase = "release"
+        elif self.side != "right" and tilt > 5.:
+            self.reason = "DRIFT"  # Hold all motion but continue sampling contact.
         elif self.contact.since is not None or lead >= 0.003 or gap <= -0.002 or sent >= 0.13:
             self.reason = "CONTACT"
         else:

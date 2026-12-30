@@ -1530,9 +1530,10 @@ def test_playback_does_not_close_on_clock_alone() -> None:
     assert servo._plan.elapsed == servo._plan.duration
     assert servo.trace[-1]["travel_wait"] == 1
     obs = servo.model.q_to_deg(servo._plan.joints[-1])
-    det.frame_id += 1
-    servo.update(obs, -62., det, 1 / 30)
-    assert servo._reached
+    for i in range(3):
+        det.frame_id += 1
+        servo.update(obs, -62., det, 1 / 30)
+        assert servo._reached == (i == 2)
 
 
 def test_playback_lag_freezes_clock_until_interrupted_pose_is_restored() -> None:
@@ -1552,7 +1553,7 @@ def test_playback_lag_freezes_clock_until_interrupted_pose_is_restored() -> None
     assert not servo.motion_paused and servo._plan.elapsed > elapsed
 
 
-@pytest.mark.parametrize("offset,accepted", [(-.00251, False), (-.0025, True), (.0025, True), (.00251, False)])
+@pytest.mark.parametrize("offset,accepted", [(-.00301, False), (-.003, True), (.00282, True), (.003, True), (.00301, False)])
 def test_right_playback_close_signed_boundary(offset: float, accepted: bool) -> None:
     servo, obs, det = _tcp_fixture()
     for _ in range(3):
@@ -1562,15 +1563,18 @@ def test_right_playback_close_signed_boundary(offset: float, accepted: bool) -> 
     stroke = servo._stroke
     rotation, _ = servo.model.fk(servo._q_obs)
     position = stroke.start + stroke.axis * (stroke.travel - offset)
-    servo._tcp_step(det, 1., 1 / 30, rotation, position)
+    for i in range(3):
+        servo._tcp_step(det, 1. + i / 30, 1 / 30, rotation, position)
     assert servo._reached == accepted
     assert servo.cfg.tol_m == .002
 
 
 @pytest.mark.parametrize("joint,lags,close", [
     (0, [1.145, 1.17, 1.145], True),  # 220137
-    (0, [-1.2] * 3, True),
-    (0, [1.201] * 3, False),
+    (0, [-2.5] * 3, True),
+    (0, [2.501] * 3, False),
+    (0, [2.01] * 3, True),
+    (5, [.8, .95, .8], False),
     (0, [1.2, 1.08, 1.2], False),
     (0, [1.14, -1.14, 1.14], False),
     (5, [1.235, 1.235, 1.257], True),
@@ -1614,20 +1618,20 @@ def test_right_tcp_combined_j1_j6_stability(
     servo._plan.elapsed = servo._plan.duration
     servo._q_obs = servo._plan.joints[-1].copy()
     servo._q_cmd = servo._q_obs.copy()
-    servo._q_cmd[0] += np.deg2rad(1.145)
+    servo._q_cmd[0] += np.deg2rad(2.5)
     servo._q_cmd[6] += np.deg2rad(joint7_lag)
     rotation, _ = servo.model.fk(servo._q_obs)
     stroke = servo._stroke
     with caplog.at_level("INFO", logger="openarm_src.grasp.servo"):
-        for i, error_mm in enumerate([2.38, 2.38, 2.51, 2.38, 2.38, 2.5]):
+        for i, error_mm in enumerate([2.82, 2.82, 3.01, 2.82, 2.82, 3.0]):
             servo._q_cmd[5] = servo._q_obs[5] + np.deg2rad(joint6_lags[i])
             position = stroke.start + stroke.axis * (stroke.travel - error_mm / 1000)
             servo._tcp_step(det, 1. + i / 30, 1 / 30, rotation, position)
             assert servo._reached == (i == 5 and accepted)
-            if error_mm > 2.5:
+            if error_mm > 3.:
                 assert servo.reason == "WAIT TCP"
     row = servo.trace[-1]
-    assert row["joint1_lag_deg"] == 1.145
+    assert row["joint1_lag_deg"] == 2.5
     assert row["joint6_lag_deg"] == joint6_lags[-1]
     assert row["joint7_lag_deg"] == joint7_lag
     if accepted:
@@ -1818,7 +1822,7 @@ def test_212527_right_endpoint_uses_bounded_feedback(fault: str) -> None:
         if fault == "none":
             measured = servo._q_cmd + bias
     if fault == "none":
-        assert servo._reached and servo._last_err <= .0025
+        assert servo._reached and servo._last_err <= .003
         assert 0 < plan.extra_m <= .002
     else:
         assert not servo._reached
@@ -1951,7 +1955,7 @@ def test_012447_trim_needs_motion_and_light_load(case: str) -> None:
             assert not servo._reached and servo.phase == Phase.SERVO
             continue
         if servo.phase == Phase.CLOSE:
-            assert servo._last_err <= .0025
+            assert servo._last_err <= .003
         if servo.phase == Phase.LIFT:
             if previous != Phase.LIFT:
                 assert 1.5 <= effort <= 1.875

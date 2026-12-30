@@ -107,7 +107,7 @@ def test_body_fit_can_use_pinn_depth_and_reject_depth_dropout() -> None:
     assert tray.body_error("right", image, np.zeros_like(zmap), .03, .04) is None
 
 
-@pytest.mark.parametrize("case", ["contact", "torque_only", "stall_only", "high", "stale", "short"])
+@pytest.mark.parametrize("case", ["contact", "torque_only", "stall_only", "stale", "short"])
 def test_release_requires_stall_and_unloading_near_tray(case: str) -> None:
     """Reject partial and outdated contact cues."""
     contact = Contact()
@@ -118,9 +118,59 @@ def test_release_requires_stall_and_unloading_near_tray(case: str) -> None:
             z = max(z, 0)
         load = 4.0 if i < 30 or case == "stall_only" or (case == "short" and i > 35) else 1.0
         confirmed |= contact.update(
-            i / 30 if case != "stale" else 1.0, z, load, z if case != "high" else 0.05, 0.002
+            i / 30 if case != "stale" else 1.0, z, load, 0.002, tray=True
         )
     assert confirmed == (case == "contact")
+
+
+@pytest.mark.parametrize("distance,interrupted,accepted", [
+    (.003, False, True), (.002, False, False), (.003, True, False),
+])
+def test_183458_remembers_travel_but_requires_fresh_continuous_support(
+    distance: float, interrupted: bool, accepted: bool,
+) -> None:
+    contact = Contact()
+    for i in range(65):
+        now = i/30 + (.25 if interrupted and i >= 31 else 0.)
+        z = .400 - min(i/20, 1.) * distance
+        # Descent has aged out of the history before the first unloading.
+        # A brief recovery of load must restart the 150 ms timer.
+        load = 1. if i >= 55 and i != 58 else 4.
+        confirmed = contact.update(now, z, load, .002, tray=True)
+        assert confirmed == (accepted and i == 64)
+
+
+@pytest.mark.parametrize("initial_drop,dip,confirmed", [
+    (.8, .775, True), (.8, .77, True), (.775, .775, False), (.8, .769, False),
+])
+def test_152530_tray_unloading_hysteresis(initial_drop: float, dip: float, confirmed: bool) -> None:
+    contact = Contact()
+    for i in range(30):
+        contact.update(i/30, .4 - min(i, 10)*.0003, 4., .003, tray=True)
+    for i in range(6):
+        drop = initial_drop if i < 5 else dip
+        released = contact.update(1. + i/30, .397, 4. - drop, .003, tray=True)
+        assert released == (i == 5 and confirmed)
+    if not confirmed:
+        assert contact.since is None
+
+
+@pytest.mark.parametrize("offset,stalled,unloaded,confirmed", [
+    (.032, True, True, True), (.0175, True, True, True),
+    (.032, False, True, False), (.032, True, False, False), (.075, True, True, True),
+])
+def test_tray_support_requires_motor_evidence_at_any_height(
+    offset: float, stalled: bool, unloaded: bool, confirmed: bool,
+) -> None:
+    contact = Contact()
+    result = False
+    for i in range(60):
+        gap = offset + .0004 * (30-i)
+        if stalled:
+            gap = max(offset, gap)
+        load = 16.35 if unloaded and i >= 30 else 18.4
+        result |= contact.update(i/30, .354+gap, load, .00075, tray=True)
+    assert result == confirmed
 
 
 @pytest.mark.skipif(not os.environ.get("OPENARM_URDF"), reason="requires arm model")
@@ -244,11 +294,13 @@ def test_place_with_urdf_and_simulated_contact(
                 assert -2 <= cmd[f"{side}_gripper.pos"] <= 0.0
             q = place.q_cmd - bias
         else:
-            assert np.linalg.norm(error) < 0.012
+            assert np.linalg.norm(error) < (.052 if loaded else .012)
             grip = min(grip, cmd[f"{side}_gripper.pos"])
         if place.phase == "placed":
             break
     assert phases == {"carry", "align", "lower", "release", "placed"}, (place.reason, place.trace[-1])
+    align_rows = [row for row in place.trace if row["phase"] == "align"]
+    assert align_rows[-1]["aligned_samples"] == (3 if len(tray.slots) == 1 else 5)
     if use_pinn:
         assert any(row.get("body_depth_mode") == "pinn" and row["phase"] == "align" for row in place.trace)
     if tip_only:
@@ -261,14 +313,104 @@ def test_place_with_urdf_and_simulated_contact(
     if registered == "occluded":
         rows = [row for row in place.trace if row["phase"] == "align"]
         assert sum(row.get("xy_source") == "locked_tcp" for row in rows) >= 100
-        assert any(row.get("aligned_samples") == 0 and row.get("slot_distance_mm", 100) < 8
+        assert any(row.get("aligned_samples") == 0 and row.get("slot_distance_mm", 100) <= 50
                    and row.get("encoder_only") for row in rows)
-        assert all(row["xy_source"] == "white_cap+tcp" for row in rows[-5:])
+        assert all(row["xy_source"] == "white_cap+tcp" for row in rows[-3:])
         assert len({(row["slot_world_x_mm"], row["slot_world_y_mm"]) for row in rows}) == 1
     contact = next(i for i, row in enumerate(place.trace) if row.get("contact"))
     assert place.trace[contact]["phase"] == "lower"
     assert place.trace[contact + 1]["phase"] == "release"
     assert np.linalg.norm(pos[:2] - place.anchor[:2]) < .001
+
+
+@pytest.mark.parametrize("tilt,accepted", [(5.1, True), (10., True), (10.01, False)])
+def test_182429_six_axis_predicted_tilt(tilt: float, accepted: bool) -> None:
+    # Isolate the candidate FK from the measured attitude at the start of the step.
+    def fk(q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        angle = np.deg2rad(90. - (tilt if q[0] else 4.93))
+        c, s = np.cos(angle), np.sin(angle)
+        return np.array([[c, 0., -s], [0., 1., 0.], [s, 0., c]]), np.array([0., 0., -q[0]])
+
+    dq = np.array([.00044, 0., 0., 0., 0., 0., 0.])
+    model = SimpleNamespace(fk=fk, tcp_translation_to_dq=lambda *args: dq.copy(),
+                            tcp_twist_to_dq=lambda *args, **kw: dq.copy(), q_to_deg=np.degrees,
+                            clip_deg=lambda deg: deg)
+    place = Placement("right", model, .35, .03, 0.)
+    place.phase = "lower"
+    place.measured_q = np.zeros(7)
+    place.q_cmd = np.zeros(7)
+    place.q_cmd[6] = np.deg2rad(4.9)
+    place.trace.append({"phase": "lower"})
+    place._move(np.array([0., 0., -.00044]), 1/30)
+    assert place.trace[-1]["predicted_tilt_deg"] == tilt
+    assert f"TCP 預測傾角 {tilt:.3f}°" in place.status()
+    assert place.q_cmd[0] == (dq[0] if accepted else 0.)
+    assert (place.reason == "J7 PATH") == (not accepted)
+
+
+@pytest.mark.skipif(not os.environ.get("OPENARM_URDF"), reason="requires arm model")
+@pytest.mark.parametrize("encoder_recovers,delayed", [(True, False), (False, False), (True, True)])
+def test_six_axis_lower_and_contact_release(encoder_recovers: bool, delayed: bool) -> None:
+    pytest.importorskip("pinocchio")
+    rgb, depth, tray = scene()
+    model = ArmModel("right")
+    # Representative pose near the recorded TCP (226, -70, 394 mm).
+    q = model.deg_to_q(np.array([10.84, -3.85, -20.14, 54.34, -5.32, 13.63, 30. if delayed else 21.58]))
+    _, start = model.fk(q)
+    floor = start[2] - .040
+    hold = ContactGrip(25.)
+    for _ in range(4):
+        hold.close(-38.5, -40.03, .603, 1/30)
+    hold.request = -33.38
+    grip = -36.88
+    hold.begin_lift(grip)
+    place = Placement("right", model, floor - tray.surface_offset, .03, 0., hold=hold)
+    bias = model.deg_to_q(np.array([2.37, -.85, .01, 1.39, .14, -1.17, 5.02]))
+    place.q_cmd = q + bias
+    held_j7 = place.q_cmd[6]
+    place.lift_bias = bias.copy()
+    place.phase = "lower"
+    place.anchor = start.copy()
+    place.command_z = start[2]
+    if delayed:
+        tilted = q.copy()
+        tilted[6] += np.deg2rad(6.)
+        place.update(0., 1/30, tilted, grip, 4., tray, rgb, depth, 0., tilted + bias, grip_torque=1.5)
+        assert place.trace[-1]["tcp_tilt_deg"] > 10.
+        assert place.phase == "lower" and place.reason == "POSE TILT"
+        np.testing.assert_array_equal(place.q_cmd, q + bias)
+    for i in range(450):
+        supported = model.fk(q)[1][2] <= floor + .0004
+        now = (21. if delayed else 0.) + i / 30
+        cmd = place.update(now, 1/30, q, grip, 1. if supported else 4., tray,
+                           rgb, depth, now, place.q_cmd.copy(), grip_torque=1.5)
+        if delayed and i == 0:
+            assert 5.29 < place.trace[-1]["tcp_tilt_deg"] < 5.31
+        if i < 8:
+            assert place.q_cmd[6] == held_j7
+            assert place.trace[-1].get("j7_redistributed")
+            assert place.trace[-1]["six_axis_dz_mm"] < 0.
+        elif i == 8 and encoder_recovers:
+            # Encoder catches up after six-axis progress in the loaded pose.
+            bias[6] = np.deg2rad(4.5)
+        if place.trace[-1]["phase"] == "lower":
+            assert cmd["right_gripper.pos"] == pytest.approx(-33.38)
+        if not supported:
+            assert place.phase == "lower"
+            q = place.q_cmd - bias
+        else:
+            grip = min(grip, cmd["right_gripper.pos"])
+        if not encoder_recovers and place.reason in ("J7 PATH", "DRIFT"):
+            assert place.q_cmd[6] == held_j7
+            assert place.phase == "lower" and not any(row.get("contact") for row in place.trace)
+            return
+        if place.phase == "placed":
+            break
+    assert encoder_recovers and place.phase == "placed", (place.reason, place.trace[-1])
+    assert any(row.get("j7_redistributed") for row in place.trace)
+    contact = next(i for i, row in enumerate(place.trace) if row.get("contact"))
+    assert place.trace[contact+1]["phase"] == "release"
+    assert np.linalg.norm(model.fk(q)[1][:2] - start[:2]) < .002
 
 
 @pytest.mark.skipif(not os.environ.get("OPENARM_URDF"), reason="requires arm model")
@@ -817,6 +959,20 @@ def masked_frame(rgb: np.ndarray, depth: np.ndarray, stamp: float) -> Detection:
     return Detection("ego", round(stamp*1000), stamp, [box], depth, depth.shape, rgb)
 
 
+@pytest.mark.parametrize("hits,status", [(19, "partial"), (20, "visible")])
+def test_tray_visibility_threshold(hits: int, status: str) -> None:
+    rgb, depth, tray = scene()
+    a, b, c, d = tray.corners
+    sampled = np.zeros_like(depth)
+    points = [(1-y)*((1-x)*a+x*b) + y*((1-x)*c+x*d)
+              for y in np.linspace(.1, .9, 5) for x in np.linspace(.1, .9, 7)]
+    for u, v in np.rint(points[:hits]).astype(int):
+        sampled[v, u] = depth[v, u]
+    info = {}
+    assert tray.visible(rgb, sampled, info)
+    assert info == {"tray_hits_grid": hits, "tray_visibility": status}
+
+
 def test_012828_partial_tray_keeps_slot_but_rejects_motion() -> None:
     rgb, depth, tray = scene()
     tray.plan_slots(1)
@@ -828,7 +984,7 @@ def test_012828_partial_tray_keeps_slot_but_rejects_motion() -> None:
         u, v = np.rint(.8*corner + .2*tray.corners.mean(axis=0)).astype(int)
         cv2.circle(rgb, (u, v), 28, (0, 0, 0), -1)
     assert tray.visible(rgb, depth, info)
-    assert info["tray_visibility"] == "partial"
+    assert info["tray_hits_grid"] >= 20 and info["tray_visibility"] == "visible"
     np.testing.assert_array_equal(tray.slots[0], slot)
     assert not tray.visible(np.zeros_like(rgb), depth-.08, info)
     assert info["tray_visibility"] == "occluded"
@@ -994,3 +1150,41 @@ def test_015549_tip_rejects_blank_and_background(monkeypatch: pytest.MonkeyPatch
         assert tip.observe(tray, rgb, depth, .04, t/30, np.eye(3), .03, None, None, rec) is None
         assert rec["body_fit_status"] == "tip_depth"
     assert tip.offset is None
+
+
+@pytest.mark.skipif(not os.environ.get("OPENARM_URDF"), reason="requires arm model")
+@pytest.mark.parametrize("stop", ["endpoint", "contact", "stalled"])
+def test_fixed_place_ego_left_then_down(stop: str) -> None:
+    """Simulate loaded encoders, with contact, no contact or a stall without unloading."""
+    model = ArmModel("right")
+    q = model.deg_to_q(np.array([-35., 0., 0., 100., 0., 0., 25.]))
+    bias = model.deg_to_q(np.array([.68, .54, .51, 2., .81, -1.12, 4.61]))
+    start = model.fk(q)[1]
+    place = Placement("right", model, start[2]-.05, .0315, 0., grip_target=-33., fixed_place=True)
+    grip = -36.
+    sent = q+bias
+    for i in range(850):
+        pos = model.fk(q)[1]
+        stopped = stop != "endpoint" and start[2]-pos[2] >= .020
+        load = 1. if stopped and stop == "contact" else 4.
+        command = place.update(i/30, 1/30, q, grip, load, None, None, None, -1., sent, grip_torque=1.5)
+        assert len(command) == 8
+        if place.phase == "transfer":
+            assert abs(pos[2]-start[2]) < .0005
+            assert grip <= -33.
+        elif place.phase == "lower":
+            assert pos[1]-start[1] == pytest.approx(.220, abs=.0005)
+        if place.phase == "placed":
+            break
+        sent = place.q_cmd.copy()
+        if not stopped:
+            q = sent-bias
+        grip = min(grip, place.grip)
+    triggers = [a["release_trigger"] for a in place.trace if "release_trigger" in a]
+    if stop == "stalled":
+        assert not triggers and place.phase == "lower" and place.grip == -33.
+    else:
+        assert place.phase == "placed", (place.reason, place.trace[-1])
+        assert triggers == ["motor_contact" if stop == "contact" else "encoder_35mm"]
+        assert start[2]-pos[2] == pytest.approx(.020 if stop == "contact" else .035, abs=.0006)
+        assert grip < -53.

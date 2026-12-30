@@ -611,3 +611,42 @@ def test_place_once_stops_only_after_completed_opening() -> None:
         assert st._placement_finished() == (phase == "placed")
     st.config.place_once = False
     assert not st._placement_finished()
+    st.config.home_after_place = True
+    assert st._placement_finished()
+    st._placements["right"].phase = "release"
+    assert not st._placement_finished()
+
+
+def test_home_close_waits_for_arm_feedback_and_completed_release(monkeypatch) -> None:
+    from lerobot.rollout.strategies.base import BaseStrategy
+    from openarm_src.grasp.kinematics import ARM_JOINTS
+
+    strategy = _strategy(freeze=False)
+    strategy._placements = {"right": SimpleNamespace(phase="placed", grip=-60.)}
+    strategy._servos["right"].cfg = SimpleNamespace(gripper_closed_deg=0., gripper_speed_deg_s=60.)
+    wrapper = Mock()
+    wrapper.inner._grasp_returning = True
+    wrapper.inner._grasp_return_limits = {"right_gripper.pos": -60.}
+    home = {f"right_{joint}.pos": 0. for joint in ARM_JOINTS}
+    hw = SimpleNamespace(robot_wrapper=wrapper, initial_position={**home, "right_gripper.pos": 0.})
+    arrived = Mock(return_value=True)
+    monkeypatch.setattr(BaseStrategy, "return_to_initial_position", staticmethod(arrived))
+    monkeypatch.setattr("openarm_src.grasp.ibvs_assist.time.sleep", lambda _: None)
+    commands = []
+    def read(**kwargs):
+        states = {joint: {"position": 0. if commands else 6.} for joint in ARM_JOINTS}
+        states["gripper"] = {"position": commands[-1] if commands else -60., "torque": .1}
+        return states
+
+    wrapper.inner.right_arm.bus.sync_read_all_states.side_effect = read
+    wrapper.send_action.side_effect = lambda action: commands.append(action["right_gripper.pos"])
+    assert strategy.return_to_initial_position(hw)
+    assert commands[0] == -60. and commands[1] > -60.
+    assert all(0. < b-a <= 1.21 for a, b in zip(commands[1:], commands[2:]))
+    assert commands[-1] >= -2.
+    commands.clear()
+    strategy._placements["right"].phase = "release"
+    assert strategy.return_to_initial_position(hw) and not commands
+    strategy._placements["right"].phase = "placed"
+    arrived.return_value = False
+    assert not strategy.return_to_initial_position(hw) and not commands

@@ -23,6 +23,7 @@ unset PYTHONINSPECT
 # Keep torque feedback and the delivered gripper angle in the same units.
 export OPENARM_GRIPPER_SCALE=1.0
 exec python -m openarm_src.rollout_home \
+  --strategy.home_after_place=true \
   --strategy.type=ibvs_assist --strategy.detector=yoloe \
   --strategy.pinn_seed="${PINN_SEED:-124}" --strategy.pinn_shadow="${PINN_SHADOW:-false}" \
   --strategy.yoloe_model="$HOME/models/yoloe/yoloe-26s-seg.pt" \

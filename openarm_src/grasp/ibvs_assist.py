@@ -26,7 +26,7 @@ from itertools import pairwise
 import numpy as np
 
 from lerobot.rollout.configs import RolloutStrategyConfig
-from lerobot.rollout.context import RolloutContext
+from lerobot.rollout.context import HardwareContext, RolloutContext
 from lerobot.rollout.strategies.base import BaseStrategy
 from lerobot.rollout.strategies.core import send_next_action
 from lerobot.utils.cycle_timer import CycleTimer
@@ -78,6 +78,7 @@ class IbvsAssistStrategyConfig(RolloutStrategyConfig):
     max_speed_m_s: float = 0.04
     ibvs_speed_scale: float = 1.0       # 夾取的移動與夾爪速度倍率
     tray_place: bool = False
+    home_after_place: bool = False
     place_once: bool = False
     lift_m: float = 0.05                # 夾取後交回 ACT 前的抬升距離
     trigger_max_px: float = 120.0       # 觸發時瓶子框中心離 s* 最多幾 px（畫面裡有別支手臂的瓶子時很重要）
@@ -379,7 +380,8 @@ class IbvsAssistStrategy(BaseStrategy):
     def _placement_finished(self) -> bool:
         """End a single cycle only after measured gripper opening completes release."""
         right = self._placements.get("right")
-        return self.config.place_once and right is not None and right.phase == "placed"
+        finish = self.config.place_once or getattr(self.config, "home_after_place", False)
+        return finish and right is not None and right.phase == "placed"
 
     def _control_label(self, side: str) -> str:
         if place := getattr(self, "_placements", {}).get(side):
@@ -634,6 +636,8 @@ class IbvsAssistStrategy(BaseStrategy):
 
     def _report_calibration(self, side: str, reg: TrayRegistration, status: str, detail: str) -> None:
         """Report each cause immediately and throttle repeats independently."""
+        if status == "unlocked" and status in reg.reported:
+            return
         now = time.perf_counter()
         if now - reg.reported.get(status, -np.inf) >= 1.:
             logger.info("[EGO] %s 世界座標標定 %s | %s", side, status, detail)
@@ -852,6 +856,8 @@ class IbvsAssistStrategy(BaseStrategy):
                     detail = "編碼器確認下降 35 mm，開始鬆爪"
                 elif place.phase == "release":
                     detail = f"馬達確認接觸，卸載 {place.contact.drop:.2f} N"
+                elif place.phase == "placed":
+                    detail = f"編碼器確認已張開，實測 {grip:.2f}°，命令 {place.grip:.2f}°"
                 logger.info("[IBVS] %s 放置 %s -> %s %s | %s",
                             side, previous_phase, place.phase, detail, place.status())
 
@@ -993,6 +999,47 @@ class IbvsAssistStrategy(BaseStrategy):
             w.writerows(servo.trace)
         logger.info("[IBVS] 接手紀錄已存：%s（%d 筆偵測）", path, len(servo.trace))
 
+    def return_to_initial_position(self, hw: HardwareContext, duration_s: float = 3., fps: int = 50) -> bool:
+        arrived = super().return_to_initial_position(hw, duration_s, fps)
+        robot = hw.robot_wrapper.inner
+        place = getattr(self, "_placements", {}).get("right")
+        if not (arrived and getattr(robot, "_grasp_returning", False) and place and place.phase == "placed"):
+            return arrived
+
+        home = hw.initial_position
+        key = "right_gripper.pos"
+        cfg = self._servos["right"].cfg
+        target = cfg.gripper_closed_deg
+        try:
+            goals = np.array([home[f"right_{name}.pos"] for name in ARM_JOINTS])
+            request = place.grip
+            for _ in range(3 * fps):
+                states = robot.right_arm.bus.sync_read_all_states(require_fresh=True)
+                joints = np.array([states[name]["position"] for name in ARM_JOINTS])
+                position = float(states["gripper"]["position"])
+                torque = float(states["gripper"]["torque"])
+                if not np.isfinite(np.r_[goals, joints, position, torque]).all():
+                    raise ValueError("無有效馬達回授")
+                if np.max(abs(joints - goals)) <= 5.:
+                    if position >= target - 2.:
+                        logger.info("[HOME] 右爪合爪完成，實測 %.2f°", position)
+                        return True
+                    if abs(torque) >= 1.5:
+                        logger.warning("[HOME] 右爪扭矩 %.2f Nm，停止合爪，實測 %.2f°", torque, position)
+                        robot._grasp_return_limits[key] = position
+                        hw.robot_wrapper.send_action({**home, key: position})
+                        return False
+                    if request == place.grip:
+                        logger.info("[HOME] 右臂編碼器確認歸位，開始合爪")
+                    request = min(target, request + cfg.gripper_speed_deg_s / fps, position + 3.)
+                    robot._grasp_return_limits[key] = request
+                hw.robot_wrapper.send_action({**home, key: request})
+                time.sleep(1 / fps)
+            logger.warning("[HOME] 歸位後合爪未完成，最後實測開度 %.2f°", position)
+        except (KeyError, OSError, RuntimeError, ValueError) as exc:
+            logger.warning("[HOME] 歸位後合爪中止：%s", exc)
+        return False
+
     def teardown(self, ctx: RolloutContext) -> None:
         if hasattr(self, "_tray_worker"):
             self._tray_worker.shutdown(wait=True, cancel_futures=True)
@@ -1003,6 +1050,7 @@ class IbvsAssistStrategy(BaseStrategy):
             for side, hold in getattr(self, "_grip_holds", {}).items():
                 place = getattr(self, "_placements", {}).get(side)
                 if place is not None and place.phase in ("release", "placed"):
+                    robot._grasp_return_limits[f"{side}_gripper.pos"] = place.grip
                     continue
                 if isinstance(hold, ContactGrip) and hold.request is not None and not hold.slipping:
                     robot._grasp_return_limits[f"{side}_gripper.pos"] = hold.request

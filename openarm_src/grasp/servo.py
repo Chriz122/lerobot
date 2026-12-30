@@ -100,9 +100,10 @@ CAMERA_RESERVE_M = 0.040
 D405_ALIGNMENT_MIN_M = 0.070
 TCP_HANDOFF_M = 0.077
 TCP_STROKE_MAX_M = 0.040
-RIGHT_CLOSE_TOL_M = 0.0025
+RIGHT_CLOSE_TOL_M = 0.003
+RIGHT_TRIM_CROSS_TOL_M = 0.0025
 RIGHT_CLOSE_AXIS_MAX_DEG = 2.0
-RIGHT_CLOSE_JOINT_MAX_DEG = {0: 1.2, JOINT6: 2.0}
+RIGHT_CLOSE_JOINT_MAX_DEG = {0: 2.5, JOINT6: 2.0}
 TCP_RECOVERY_MAX_M = 0.006
 TCP_RECOVERY_SPEED_M_S = 0.004
 TURN_CLEARANCE_M = 0.070
@@ -1225,7 +1226,7 @@ class ArmGraspServo:
         rec.update(tcp_extra_mm=round(plan.extra_m * 1000, 3),
                    tcp_error_mm=round(self._last_err * 1000, 3))
         if (not self._gripper_open_enough() or not 0 < remaining <= .0045
-                or cross >= self._close_tol_m or self._last_err > .0045):
+                or cross >= RIGHT_TRIM_CROSS_TOL_M or self._last_err > .0045):
             plan.settle_start = None
             rec["trim_status"] = "geometry"
             self.reason = "WAIT TCP GEOMETRY"
@@ -1536,21 +1537,24 @@ class ArmGraspServo:
         if self.side == "right" and self._plan is not None:
             limits = np.full(len(ARM_JOINTS), self.cfg.reach_tol_deg)
             for joint, limit in RIGHT_CLOSE_JOINT_MAX_DEG.items():
-                limits[joint] = max(limit, self.cfg.reach_tol_deg)
+                limits[joint] = limit
             outside_limits = magnitudes > limits + 1e-9
             if np.any(outside_limits):
                 samples.clear()
+                settled = False
                 blocking_joint = int(np.argmax(np.where(outside_limits, magnitudes, -np.inf)))
             else:
                 samples.append(errors)
-                unsettled = outside_nominal.copy()
-                if len(samples) == samples.maxlen:
-                    unsettled &= np.ptp(samples, axis=0) > .1 + 1e-9
+                spans = np.ptp(samples, axis=0) if len(samples) == samples.maxlen else None
+                unstable = []
                 for joint in RIGHT_CLOSE_JOINT_MAX_DEG:
-                    rec[f"close_j{joint + 1}_settled"] = int(not unsettled[joint])
-                settled = not np.any(unsettled)
-                if not settled:
-                    blocking_joint = int(np.argmax(np.where(unsettled, magnitudes, -np.inf)))
+                    stable = spans is not None and spans[joint] <= .1 + 1e-9
+                    rec[f"close_j{joint + 1}_settled"] = int(stable)
+                    if not stable:
+                        unstable.append(joint)
+                settled = not unstable
+                if unstable:
+                    blocking_joint = max(unstable, key=magnitudes.__getitem__)
         if settled:
             self.reason = ""
             self._reached = True
