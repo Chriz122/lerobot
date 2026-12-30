@@ -998,6 +998,7 @@ class ArmGraspServo:
             camera_range_mm=round(self.camera_range_m * 1000, 1), end_gap_mm=round(gap * 1000, 1),
             remaining_mm=round(distance * 1000, 1),
             ex=round(float(error[0]), 4), ey=round(float(error[1]), 4),
+            ex_mm=round(float(error[0]) * 1000, 3), ey_mm=round(float(error[1]) * 1000, 3),
         )
         center_xy = (position + error)[:2]
         jaw_error = gripper_vertical_axis_error_deg(rotation)
@@ -1418,10 +1419,13 @@ class ArmGraspServo:
         self.camera_range_m = float(np.linalg.norm(to_center) - stroke.width_mm / 2000)
         end_gap = predicted_camera_gap(rotation, self.target.cam_p_tcp, stroke.width_mm)
         jaw = gripper_vertical_axis_error_deg(rotation)
-        self._last_err = float(np.linalg.norm(center - position))
+        error = center - position
+        self._last_err = float(np.linalg.norm(error))
         rec = dict(
             t=round(now, 3), frame=self._last_det_id, phase=self.phase.value, fusion="tcp" if self.fusion else "",
             tcp_plan_mm=round(stroke.travel * 1000, 2), tcp_done_mm=round(progress * 1000, 2),
+            ex=round(float(error[0]), 4), ey=round(float(error[1]), 4),
+            ex_mm=round(float(error[0]) * 1000, 3), ey_mm=round(float(error[1]) * 1000, 3),
             remaining_mm=round(remaining * 1000, 2), cross_mm=round(np.linalg.norm(drift) * 1000, 2),
             camera_range_mm=round(self.camera_range_m * 1000, 1), end_gap_mm=round(end_gap * 1000, 1),
             bottle_width_mm=round(stroke.width_mm, 1), tcp_z=round(float(position[2]), 4),

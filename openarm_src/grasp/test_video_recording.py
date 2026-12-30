@@ -3,6 +3,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 
+import cv2
 import numpy as np
 import pytest
 
@@ -133,10 +134,16 @@ def test_recorder_produces_decodable_mp4_files(tmp_path) -> None:
 
 @pytest.mark.parametrize("phase", ["ALIGN", "TCP", "CLOSE", "LIFT", "PLACE XY", "LOWER", "RELEASE", "PLACED"])
 @pytest.mark.parametrize("mode", ["PINN", "IBVS"])
-def test_ego_yellow_modes_display_pinn(phase: str, mode: str) -> None:
+@pytest.mark.parametrize("pinn_active", [False, True])
+def test_ego_yellow_modes_display_selected_controller(phase: str, mode: str, pinn_active: bool) -> None:
     image = np.zeros((480, 640, 3), dtype=np.uint8)
     expected = np.zeros_like(image)
-    video_recording.draw_ego_modes(image, "FROZEN", f"{mode} / {phase}")
-    video_recording.draw_ego_modes(expected, "ACT", "PINN")
+    video_recording.draw_ego_modes(image, "FROZEN", f"{mode} / {phase}", pinn_active=pinn_active)
+    video_recording.draw_ego_modes(expected, "ACT", "ACT")
+    expected[:34, 320:] = (16, 24, 36)
+    expected[:34, 320:325] = (255, 202, 85)
+    cv2.putText(expected, "RIGHT", (332, 22), cv2.FONT_HERSHEY_SIMPLEX, .48, (220, 225, 235), 1, cv2.LINE_AA)
+    cv2.putText(expected, "PINN" if pinn_active else "IBVS", (396, 23),
+                cv2.FONT_HERSHEY_SIMPLEX, .55, (255, 202, 85), 1, cv2.LINE_AA)
     np.testing.assert_array_equal(image, expected)
     np.testing.assert_array_equal(image[5, 321], [255, 202, 85])

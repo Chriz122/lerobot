@@ -954,8 +954,8 @@ class Placement:
         if "tcp_tilt_deg" in row and self.reason != "MOTOR":
             joints = " ".join(f"J{i}={row[f'joint{i}_lag_deg']:+.2f}°" for i in range(1, len(ARM_JOINTS) + 1))
             details.append(f"TCP 傾角 {row['tcp_tilt_deg']:.2f}° | {joints}")
-        if row.get("j7_redistributed") and row.get("phase") == "lower" and "six_axis_dz_mm" in row:
-            details.append(f"J7 固定 | 六軸預估 ΔZ {row['six_axis_dz_mm']:+.2f} mm")
+        if "lower_locked_axes" in row:
+            details.append(f"{row['lower_locked_axes']} 固定 | 預估 ΔZ {row['lower_step_z_mm']:+.2f} mm")
             if "predicted_tilt_deg" in row:
                 details.append(f"TCP 預測傾角 {row['predicted_tilt_deg']:.3f}°")
         if "limit_axes" in row:
@@ -995,44 +995,59 @@ class Placement:
         lag7 = self.q_cmd[6] - q[6]
         recovering = bool(np.any(angular) and r[2, 0] < np.cos(np.deg2rad(5.)))
         limit7 = np.deg2rad(4.5 if recovering else 5.)
-        redistributed = False
-        lower_locked = (self.phase == "lower" and delta[2] < 0
-                        and max(abs(lag7), abs(lag7 + dq[6])) >= np.deg2rad(4.8))
-        if lower_locked or (abs(lag7 + dq[6]) > limit7 and lag7 * dq[6] > 0):
-            horizontal = self.phase in ("carry", "align") and np.linalg.norm(delta[:2]) > 1e-8
-            if recovering or horizontal or lower_locked:
-                # Hold the loaded J7 target and solve the TCP step with the remaining joints.
-                locked = np.zeros(7, dtype=bool)
-                locked[6] = True
-                dq = self.model.tcp_twist_to_dq(
-                    q, np.r_[r.T @ delta, angular], locked_joints=locked,
-                    rotation_weight=.05 if horizontal or lower_locked else 1.,
-                )
-                redistributed = True
-                self.trace[-1]["j7_redistributed"] = 1
-            else:
-                # Scale the full translation to preserve the vertical path.
-                dq *= max(0., limit7 - abs(lag7)) / abs(dq[6])
-            self.trace[-1]["j7_limited"] = 1
-        dq *= min(1.0, np.deg2rad(12 * dt) / max(1e-9, np.max(np.abs(dq))))
+        lowering = self.phase == "lower" and delta[2] < 0
+        horizontal = self.phase in ("carry", "align") and np.linalg.norm(delta[:2]) > 1e-8
+        locked = np.zeros(len(ARM_JOINTS), dtype=bool)
+        twist = np.r_[r.T @ delta, angular]
+        if lowering:
+            # IK uses the loaded encoder pose; end stops also apply to the
+            # motor command, which may lead those encoders under load.
+            while True:
+                dq *= min(1., np.deg2rad(12 * dt) / max(1e-9, np.max(np.abs(dq))))
+                target = self.model.q_to_deg(self.q_cmd + dq)
+                lock2 = (self.side == "right" and not locked[1]
+                         and target[1] < self.model.clip_deg(target)[1])
+                lock7 = not locked[6] and max(abs(lag7), abs(lag7 + dq[6])) >= np.deg2rad(4.8)
+                if not (lock2 or lock7):
+                    break
+                locked[1] |= lock2
+                locked[6] |= lock7
+                dq = self.model.tcp_twist_to_dq(q, twist, locked_joints=locked,
+                                                rotation_weight=.05 if locked[6] else 1.)
+            if locked[6]:
+                self.trace[-1].update(j7_limited=1, j7_redistributed=1)
+        else:
+            if abs(lag7 + dq[6]) > limit7 and lag7 * dq[6] > 0:
+                if recovering or horizontal:
+                    locked[6] = True
+                    dq = self.model.tcp_twist_to_dq(q, twist, locked_joints=locked,
+                                                    rotation_weight=.05 if horizontal else 1.)
+                    self.trace[-1]["j7_redistributed"] = 1
+                else:
+                    dq *= max(0., limit7 - abs(lag7)) / abs(dq[6])
+                self.trace[-1]["j7_limited"] = 1
+            dq *= min(1., np.deg2rad(12 * dt) / max(1e-9, np.max(np.abs(dq))))
         if np.any(angular):
             predicted = self.model.fk(q + dq)[0][2, 0]
             self.trace[-1]["predicted_tilt_deg"] = round(float(np.degrees(np.arccos(np.clip(predicted, -1., 1.)))), 3)
             if recovering and predicted <= r[2, 0]:
                 self.pause("LEVEL DIRECTION")
                 return
-        if redistributed:
+        if np.any(locked):
             candidate_r, candidate_p = self.model.fk(q + dq)
             step = candidate_p - self.model.fk(q)[1]
-            self.trace[-1].update(six_axis_xy_mm=round(float(np.linalg.norm(step[:2])) * 1000, 3),
+            if locked.sum() == 1:
+                self.trace[-1].update(six_axis_xy_mm=round(float(np.linalg.norm(step[:2])) * 1000, 3),
                                   six_axis_dz_mm=round(float(step[2]) * 1000, 3))
-            if lower_locked:
+            if lowering:
+                axes = ",".join(f"J{i+1}" for i in np.flatnonzero(locked))
+                self.trace[-1].update(lower_locked_axes=axes, lower_step_z_mm=round(1000 * float(step[2]), 3))
                 axis_z = candidate_r[2, 0]
                 predicted_tilt = np.degrees(np.arccos(np.clip(axis_z, -1., 1.)))
                 self.trace[-1]["predicted_tilt_deg"] = round(float(predicted_tilt), 3)
                 tilt_ok = axis_z >= np.cos(np.deg2rad(10.))
                 if step[2] >= 0 or np.linalg.norm(step[:2]) > -step[2] * .15 or not tilt_ok:
-                    self.reason = "J7 PATH"  # Hold motion while continuing motor contact sampling.
+                    self.reason = f"{axes} PATH"  # Keep sampling motor contact during a path hold.
                     return
             if horizontal and (step[:2] @ delta[:2] <= 0 or abs(step[2] - delta[2]) > .0005
                                or candidate_r[2, 0] < np.cos(np.deg2rad(5.))):

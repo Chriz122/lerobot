@@ -414,6 +414,55 @@ def test_six_axis_lower_and_contact_release(encoder_recovers: bool, delayed: boo
 
 
 @pytest.mark.skipif(not os.environ.get("OPENARM_URDF"), reason="requires arm model")
+@pytest.mark.parametrize("initial_j7_lag", [4.493, 4.9])
+def test_153016_lower_reallocates_at_commanded_j2_limit(initial_j7_lag: float) -> None:
+    pytest.importorskip("pinocchio")
+    rgb, depth, tray = scene()
+    model = ArmModel("right")
+    # First rejected target in 153016, with J2 held at its valid command boundary.
+    command = model.deg_to_q(np.array([14.7451, -8., -16.5662, 49.9297, -2.2053, -6.0423, 26.3258]))
+    bias = model.deg_to_q(np.array([2.295, -.796, -.109, 1.103, -.021, -1.44, initial_j7_lag]))
+    q = command - bias
+    _, start = model.fk(q)
+    floor = start[2] - .02671
+    grip = -36.49
+    hold = ContactGrip(25.)
+    for _ in range(4):
+        hold.close(-38.5, -40.03, .603, 1/30)
+    hold.request = -32.75
+    hold.begin_lift(grip)
+    place = Placement("right", model, floor - tray.surface_offset, .03, 0., hold=hold)
+    place.q_cmd = command.copy()
+    place.lift_bias = bias.copy()
+    place.phase = "lower"
+    place.anchor = start.copy()
+    place.command_z = start[2]
+    for i in range(350):
+        supported = model.fk(q)[1][2] <= floor + .0004
+        cmd = place.update(i/30, 1/30, q, grip, 1. if supported else 4., tray, rgb, depth,
+                           i/30, place.q_cmd.copy(), grip_torque=1.5)
+        assert cmd["right_joint_2.pos"] >= -8.
+        if i == 0:
+            row = place.trace[-1]
+            assert row["lower_locked_axes"] == ("J2,J7" if initial_j7_lag >= 4.8 else "J2")
+            assert row["lower_step_z_mm"] < 0. and place.q_cmd[1] == command[1]
+            if initial_j7_lag >= 4.8:
+                assert place.q_cmd[6] == command[6]
+        if i == 7:
+            bias[6] = np.deg2rad(4.493)
+        if not supported:
+            assert place.phase == "lower" and cmd["right_gripper.pos"] == pytest.approx(-32.75)
+            q = place.q_cmd - bias
+        else:
+            grip = min(grip, cmd["right_gripper.pos"])
+        if place.phase == "placed":
+            break
+    assert place.phase == "placed" and grip < -53.
+    confirmed = next(i for i, row in enumerate(place.trace) if row.get("contact"))
+    assert place.trace[confirmed+1]["phase"] == "release"
+
+
+@pytest.mark.skipif(not os.environ.get("OPENARM_URDF"), reason="requires arm model")
 def test_003804_unlocked_tray_allows_only_horizontal_transport() -> None:
     pytest.importorskip("pinocchio")
     model = ArmModel("right")

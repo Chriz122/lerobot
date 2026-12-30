@@ -13,7 +13,7 @@ from openarm_src.grasp.ibvs_assist import IbvsAssistStrategy
 
 def _strategy(freeze: bool):
     st = IbvsAssistStrategy.__new__(IbvsAssistStrategy)
-    st.config = SimpleNamespace(freeze_other_arm=freeze, preopen=False)
+    st.config = SimpleNamespace(freeze_other_arm=freeze, preopen=False, pinn_seed=0, pinn_shadow=False)
     st._preopening = set()
     st._servos = {"left": SimpleNamespace(active=False), "right": SimpleNamespace(active=False)}
     st._frozen = {}

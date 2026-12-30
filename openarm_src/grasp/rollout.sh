@@ -9,6 +9,25 @@ if [ -z "${BASH_VERSION:-}" ]; then
 fi
 
 set -e
+mode_arg="${1:-}"
+pinn_seed="${PINN_SEED:-124}"
+pinn_shadow="${PINN_SHADOW:-false}"
+case "${mode_arg,,}" in
+  pinn)
+    if [[ "$pinn_seed" == 0 ]]; then pinn_seed=124; fi
+    shift
+    ;;
+  ibvs)
+    pinn_seed=0
+    pinn_shadow=false
+    shift
+    ;;
+  ''|-*) ;;  # 原有 rollout 選項直接傳給 Python。
+  *)
+    printf '未知模式 %s。用法：bash openarm_src/grasp/rollout.sh [pinn|ibvs] [rollout 選項]\n' "$mode_arg" >&2
+    exit 2
+    ;;
+esac
 cd "$(dirname "$0")/../.."
 if [[ -n "${CONDA_EXE:-}" && -f "${CONDA_EXE%/bin/conda}/etc/profile.d/conda.sh" ]]; then
   conda_base="${CONDA_EXE%/bin/conda}"
@@ -25,7 +44,7 @@ export OPENARM_GRIPPER_SCALE=1.0
 exec python -m openarm_src.rollout_home \
   --strategy.home_after_place=true \
   --strategy.type=ibvs_assist --strategy.detector=yoloe \
-  --strategy.pinn_seed="${PINN_SEED:-124}" --strategy.pinn_shadow="${PINN_SHADOW:-false}" \
+  --strategy.pinn_seed="$pinn_seed" --strategy.pinn_shadow="$pinn_shadow" \
   --strategy.yoloe_model="$HOME/models/yoloe/yoloe-26s-seg.pt" \
   --strategy.arms=right --strategy.lock_left=true --strategy.observe_only="${OBSERVE_ONLY:-false}" \
   --strategy.freeze_other_arm=false --strategy.tray_place=true --strategy.preopen=true --strategy.contact_grip=true \

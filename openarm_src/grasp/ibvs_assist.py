@@ -422,7 +422,10 @@ class IbvsAssistStrategy(BaseStrategy):
                         cv2.drawMarker(image, (x, y), (255, 211, 65), cv2.MARKER_CROSS, 18, 2)
                         cv2.putText(image, str(index), (x+10, y-6), cv2.FONT_HERSHEY_SIMPLEX,
                                     .5, (255, 211, 65), 2, cv2.LINE_AA)
-                draw_ego_modes(image, self._control_label("left"), self._control_label("right"))
+                draw_ego_modes(
+                    image, self._control_label("left"), self._control_label("right"),
+                    pinn_active=bool(self.config.pinn_seed) and not self.config.pinn_shadow,
+                )
                 annotated[camera] = image
                 continue
             side = camera.removeprefix("wrist_")

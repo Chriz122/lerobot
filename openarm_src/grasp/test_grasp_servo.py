@@ -1569,6 +1569,25 @@ def test_right_playback_close_signed_boundary(offset: float, accepted: bool) -> 
     assert servo.cfg.tol_m == .002
 
 
+def test_playback_records_signed_base_xy_during_motion_and_endpoint_wait() -> None:
+    servo, obs, det = _tcp_fixture()
+    for _ in range(3):
+        det.frame_id += 1
+        servo.update(obs, -62., det, 1 / 30)
+    stroke = servo._stroke
+    rotation, _ = servo.model.fk(servo._q_obs)
+    endpoint = stroke.start + stroke.travel * stroke.axis
+    position = endpoint - np.array([.0032, -.0015, 0.])
+    for elapsed in (0., servo._plan.duration):
+        servo._plan.elapsed = elapsed
+        servo._tcp_step(None, 1., 1 / 30, rotation, position)
+        row = servo.trace[-1]
+        assert row["fusion"] == "TCP PLAY"
+        assert (row["ex"], row["ey"]) == (.0032, -.0015)
+        assert (row["ex_mm"], row["ey_mm"]) == (3.2, -1.5)
+    assert row["travel_wait"] == 1
+
+
 @pytest.mark.parametrize("joint,lags,close", [
     (0, [1.145, 1.17, 1.145], True),  # 220137
     (0, [-2.5] * 3, True),
